@@ -1,0 +1,98 @@
+# lp2-nx (Lost Planet 2, Xbox 360, title ID and XDK: LP2: to fill) - ReXGlue codegen configuration.
+# Rebased on renut_nx_ultimate_base. The project keeps the base's internal name "renut" (generated/renut_*.h, the renut /
+# renut_recomp targets, out/renut_image.bin) so the base's CMake, post-codegen passes and renderer glue work unchanged.
+# Everything that named a Beautiful Katamari address (the non_argument_as_local_keep list, setjmp / longjmp, function
+# boundaries, switch tables) was taken out; this game's own are found by tools/ and written down in docs/lp2-notes.md.
+
+includes = [
+"config/renut_funcs.toml",
+"config/renut_hooks.toml",
+"overrides.toml",
+]
+
+# The base's optimised codegen keys that need no per-game audit (they change how the C++ is written, not what the
+# guest sees; banjo-nx's renut_config.toml carries the reasoning and the console measurements for each):
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+skip_msr = true
+dform_disp_split = true
+fctiwz_inline = true
+fcti_inline = true
+dcbt_prefetch = true
+rotate_word_shifts = true
+fp_compares_modeless = true
+fp_mode_lookahead = true
+fp_mode_lookahead_past_branch = false
+fp_copy_pairs = true
+fp_copy_forwarding = true
+div_inline = true
+fp_moves_modeless = true
+
+# The register "diet" keys. Each needs an audit of THIS game's code (docs/lp2-notes.md, "Code generation"):
+#   - non_volatile_as_local: r14-r31, f14-f31, v14-v31 / v64-v127 as C++ locals (tools/read_before_write.py on code
+#     generated WITH the option lists the split pieces that need share_registers). v64-v127 stay in ctx in every function
+#     (a codec may keep constants in them across calls).
+#   - elide_lr_stores: no `ctx.lr = <return address>` before every call: the link register must be read only by
+#     prologue saves, setjmp / longjmp (handled at their call sites by the codegen) and the C runtime's exception helpers.
+#   - non_argument_as_local: r0, r2, r11, r12, f0, v32-v63 as C++ locals; tools/non_argument_audit.py on code generated
+#     WITHOUT it, then tools/diet_keep_list.py writes the non_argument_as_local_keep list.
+non_volatile_as_local = true
+non_volatile_as_local_keep = ["v64-v127"]
+elide_lr_stores = true
+non_argument_as_local = true
+# tools/non_argument_audit.py app/generated --noreturn=82737550 on code generated WITHOUT the option (2026-11-29; 77927 functions,
+# ENTRY 412 / RET 75 lines), then tools/diet_keep_list.py: the functions that read a register a caller sets or return one the
+# caller reads.
+# 194 ENTRY and 138 RET functions (tools/diet_keep_list.py, from tools/non_argument_audit.py).
+non_argument_as_local_keep = [
+    0x82459B98, 0x8246AFC8, 0x82476FD0, 0x82477028, 0x82477208, 0x82477248, 0x824BC320, 0x824BC330,
+    0x824BC370, 0x824BC380, 0x824BCCF8, 0x8251A270, 0x8252E5F8, 0x826A8F34, 0x826A8FB4, 0x826A902C,
+    0x827314E8, 0x8273196C, 0x8273198C, 0x82731EC8, 0x82731EF4, 0x82731FFC, 0x8273201C, 0x82732E20,
+    0x82732E40, 0x82733008, 0x82733028, 0x82733338, 0x82733358, 0x827334B0, 0x827334D0, 0x82733708,
+    0x82733728, 0x82733A88, 0x82733AA8, 0x8273429C, 0x827342BC, 0x82735668, 0x827370B8, 0x82737414,
+    0x8273BD74, 0x8273BD94, 0x8273C698, 0x8273C6B8, 0x8273C824, 0x8273C844, 0x8273E0C4, 0x8273E0E4,
+    0x8273E318, 0x8273E338, 0x8273E9AC, 0x8273E9CC, 0x82741918, 0x82742834, 0x82742854, 0x827443E8,
+    0x827444B0, 0x82745218, 0x82745238, 0x827555FC, 0x82755624, 0x827558F4, 0x8275591C, 0x827561B8,
+    0x827561D8, 0x827A3B38, 0x827AFD30, 0x827B3528, 0x827B3948, 0x827B45A0, 0x827B5060, 0x827BE680,
+    0x827C00B8, 0x827C5FD8, 0x827C78F8, 0x827CBF98, 0x827E1EC8, 0x827E2750, 0x827E5F28, 0x827E9968,
+    0x827EA878, 0x827F2AE8, 0x827F5030, 0x827F90D0, 0x827FD228, 0x827FF480, 0x8280E4F8, 0x8280E8D8,
+    0x82811210, 0x828143A8, 0x828154F0, 0x8282EA90, 0x8282F430, 0x8282F440, 0x8282F978, 0x8282FA88,
+    0x8282FB98, 0x82872B60, 0x82944398, 0x8294E7D8, 0x8294F290, 0x8294F920, 0x8298F018, 0x8298F6E8,
+    0x829902C8, 0x829C3BB8, 0x829CC180, 0x829CC398, 0x829D0448, 0x829D4440, 0x829E1BB0, 0x829EA120,
+    0x829EFCC8, 0x829F02B8, 0x829F08A8, 0x829F38E8, 0x82A0BBE0, 0x82A0C298, 0x82A0CF08, 0x82A0E120,
+    0x82A0E3D0, 0x82A0E850, 0x82A0EC98, 0x82A1E318, 0x82A2A748, 0x82A2CBE0, 0x82A34C70, 0x82A41F20,
+    0x82A424D0, 0x82A43A68, 0x82A449F8, 0x82A44E30, 0x82A451D0, 0x82AC2E58, 0x82AC2F90, 0x82AC8768,
+    0x82AC8930, 0x82AC9888, 0x82AC9AF8, 0x82AC9FD8, 0x82ACAD78, 0x82BAE570, 0x82BBC5C0, 0x82BBCE90,
+    0x82BBCF00, 0x82BBD168, 0x82BBD270, 0x82BBD338, 0x82BBD448, 0x82BBD5A8, 0x82BBE248, 0x82BD5E64,
+    0x82BD5E80, 0x82BD5EA4, 0x82BD5EB0, 0x82BD7EE8, 0x82BDC2A8, 0x82BDC900, 0x82BDD640, 0x82BDDA00,
+    0x82BE0238, 0x82BE0C88, 0x82BE13C8, 0x82BE1C68, 0x82BE20A8, 0x82BE2CA0, 0x82BE3450, 0x82BE3510,
+    0x82BE3640, 0x82BE4FD0, 0x82BE5520, 0x82BE5738, 0x82BE5C30, 0x82BE7218, 0x82BE8420, 0x82C7E0F0,
+    0x82C84030, 0x82C89710, 0x82C89D10, 0x82C8EDE8, 0x82C8F578, 0x82C8FBD0, 0x82CC1258, 0x82CC1830,
+    0x82CC2160, 0x82CC26D8, 0x82CC2988, 0x82CC3238, 0x82CC3458, 0x82CC3530, 0x82CC3938, 0x82CC3D50,
+    0x82CC4E08, 0x82D89930, 0x82D89E20, 0x82D89F80, 0x82D8A060, 0x82D8C3D8, 0x82D8C8A0, 0x82D8C9D0,
+    0x82D8CB18, 0x82DA0128, 0x82DA1274, 0x82E018FC, 0x82E05798, 0x82E06F40, 0x82EA7370, 0x82EE15F8,
+    0x82EE18B8, 0x8302ABE8, 0x83070F28, 0x8309A538, 0x830B6F50, 0x830B7110, 0x830B7208, 0x830B97A0,
+    0x830B9E70, 0x830BEB08, 0x830CEA08, 0x830CF960, 0x830CFD48, 0x830D8678, 0x830DE920, 0x830DF198,
+    0x83168040, 0x832F1118, 0x833B9298, 0x833B9420, 0x833B9548, 0x833E8920, 0x833E8C90, 0x834281B0,
+    0x8343C610, 0x8343D3C0, 0x834A3808, 0x834A3930, 0x834D1DD8, 0x834D1E18, 0x834EF238, 0x834F4CB8,
+    0x835E9858, 0x835EA920, 0x835EAFB0, 0x835EB500, 0x835FD7E8, 0x835FF7A0, 0x83605C40, 0x83607400,
+    0x83608E00, 0x8360BAC8, 0x8360BD98, 0x8360C110, 0x8360E5C0, 0x8360E6E0, 0x8360E850, 0x8360E990,
+    0x8360EB38, 0x8360EF28, 0x8360F270, 0x8360FDA8, 0x836261A0, 0x83626EF8, 0x83627800,
+]
+
+# setjmp / longjmp, found by shape (tools/ppc_dis.py; a scan of out/renut_image.bin for 18 consecutive stfd / lfd
+# f14..f31 on one base register: stfd on r3 at 0x8273788C, lfd on r7 at 0x8273758C). setjmp 0x82737870 (after the blr at
+# 0x82737860 and zero padding): `lis r4,0x8386; lwz r0,21124(r4); cmpwi; mtctr; bnectr` (a hook word), then
+# `mflr r0; mfcr; stfd f14,0(r3) ... stfd f31,136(r3); std r13..r31,152..296(r3)` into the buffer at r3 (the same shape as
+# Lost Planet 3's); longjmp 0x82737550 (after the blr at 0x82737548): `mr r7,r3; lwz r0,312(r3) ... lfd f14,0(r7) ...
+# ld r31,296(r7)` reloads them from the buffer.
+setjmp_address = 0x82737870
+longjmp_address = 0x82737550
+
+project_name = "renut"
+file_path = "assets/default.xex"
+out_directory_path = "generated"
+
+[functions]

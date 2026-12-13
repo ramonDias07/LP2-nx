@@ -1,0 +1,9 @@
+# lp2-nx: scratch vector registers that a pointer-reached function reads on entry (tools/reg_liveness.py ENTRY_READ_V): each
+# stays live at every indirect call. tools/cc_entry_census.py on the fourth codegen (2026-11-30) listed, among 44,763
+# pointer-reached functions, these reads of v0 / v32-v63 (docs/building.md, "A new game's calling convention"):
+v0      # 0x825779C8, 0x82855750, 0x82611EC8, 0x82612A58 (8 functions in all)
+v57     # 0x834F4CB8
+v58     # 0x834F4CB8
+v59     # 0x834F4CB8
+v60     # 0x834F4CB8
+v63     # 0x83070F28 (also in non_argument_as_local_keep: tools/non_argument_audit.py found a caller-set entry read there)

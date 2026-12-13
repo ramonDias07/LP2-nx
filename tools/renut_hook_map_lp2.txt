@@ -1,0 +1,123 @@
+# lp2-nx (2026-11-30): Renut's Direct3D hooks placed in Lost Planet 2 (title 434307ED, XDK 2.0.9328, D3D9 without LTCG).
+# One line per hook: <the hook line's address now in the tree (Beautiful Katamari's, XDK 5632)> <LP2 address or -> <evidence>.
+# Format and method: lost-planet-3's tools/renut_hook_map_lp3.txt. Read by tools/renut_hook_remap_lp2.py before the state
+# tables (render 0x8364E6E0 x101, sampler 0x8364EBA0 x20, {getter, setter, default} records, read only by 0x826C1798).
+# Evidence: tools/d3d_match.py against LP3 (out/logs/match_lp3.txt) and XMOWU (out/logs/match_xmowu.txt), score/next;
+# "calls"/"callers" read with tools/d3d_anchor.py and tools/ppc_show.py in this image. LP2's D3D library: 0x826A0000-0x826C8000.
+#
+# Device, creation, presentation
+824D0598  826B53B0  Direct3D_CreateDevice: allocates 24320 (li r3,24320 = 0x5F00, 826B51E8), BehaviorFlags at +24192, cmpwi r29(type),2; calls XenonGpu_Initialize 826C1F08; r8 ppDevice stored at the end
+824D0368  826B4F58  D3DDevice_Release: XMOWU 1.00; calls Uninitialize 826C21F0 and frees
+824D01C8  -         D3DDevice_AddRef: not identified (XMOWU left it unlinked too)
+824D0430  826B5030  D3DDevice_AcquireThreadOwnership: LP3 1.00, sigmatch 5632
+824D0470  826B5070  D3DDevice_ReleaseThreadOwnership: LP3 1.00, sigmatch 5632
+824D0488  826B5080  D3DDevice_UnsetAll: LP3 1.00
+824E6410  -         D3DDevice_GetDeviceCaps: no li r5,304 memcpy inside the D3D library (not linked)
+82641498  826AFD20  D3DDevice_GetDisplayMode: LP3 1.00
+824ED278  826C1F08  D3D_XenonGpu_Initialize: called by CreateDevice 826B53B0; calls 826C1E00 (the only VdInitializeEngines caller), SetRingBufferParameters 826AF8E8, CleanupGprAllocationSetup 826ACE90
+824E11A0  826C1798  D3D_InitializeApiState: the only reader of the render and sampler state tables (8364E6E0 / 8364EBA0)
+824E1408  826C1A00  D3D_InitializePresentationParameters: VdQueryVideoMode, display mode at +21752/21756/21760, CreateTexture/CreateSurface, SetRenderTarget 826AD320, SetDepthStencil 826AD670, SetGammaRamp 826ACC98 then SetPWLGamma 826ACD68
+824E1B50  826C21F0  D3D_CDevice_Uninitialize: VdShutdownEngines; called by Release 826B4F58
+824E8E90  826A9BC8  D3DDevice_Swap: the only VdSwap caller; 1632 bytes; ends with CleanupGprAllocationSetup 826ACE90
+824E9428  826AA228  D3DDevice_Present: 256 bytes, one caller; SetRenderTarget 826AD320, Sync 826A9798, Resolve 826B5C58, KickOff 826AF570, viewport 826AD270, SetScissorRect 826AC8E0, Swap 826A9BC8 (Katamari's order)
+824E89E8  826A9798  D3D_SynchronizeToPresentationInterval: XMOWU 1.00, LP3 0.97; the thunk 826A9BC0 branches to it
+824DE218  826ACC98  D3DDevice_SetGammaRamp: InitializePresentationParameters calls it with r4=0 (flags), r5 ramp (826C1C08..826C1C14)
+824DE2F8  826ACD68  D3DDevice_SetPWLGamma: the same, right after (826C1C28..826C1C34)
+# Ring, fences
+824E0298  826AF570  D3D_CDevice_KickOff: LP3/XMOWU 1.00
+824E04B0  826AF7A0  D3D_CDevice_BeginRingBig: 120 bytes, calls KickOff; LP3 1.00
+824E0110  826AF3E8  D3D_CDevice_KickOffSegment: XMOWU 1.00
+824DF3F0  826AE408  D3D_RingBufferDeviceAllocate: 560 bytes; LP3/XMOWU 1.00
+821FC318  826AE638  D3D_CDevice_AllocateInlineData: r4 dwords (slwi 2), calls RingBufferDeviceAllocate with r4=1, r5=&size
+824DFC48  826AE720  D3D_CDevice_BlockOnFence: LP3 0.68, XMOWU 0.68 (same address)
+824E03D0  826AF6A8  D3DDevice_IsFencePending: reads the VdGlobalDevice slot 0x820007E4 as XMOW's reads 0x82000654
+824E0518  -         D3DDevice_BlockUntilIdle: the LP3 candidate 826BC850 only calls KickOff (no BlockOnFence): not confirmed
+824E0590  826AF890  D3DDevice_InsertCallback: 88 bytes, KickOff then 826AF1A8
+824E05E8  826AF8E8  D3DDevice_SetRingBufferParameters: the only VdInitializeRingBuffer caller
+824D0290  826B4E30  D3D_CBlocker_Check: XMOWU 1.00
+# Draw, clear, resolve
+824F3370  826B8678  D3DDevice_Clear: LP3 1.00
+824F3248  826B8550  D3DDevice_ClearF: LP3 1.00
+824F12B8  826B5C58  D3DDevice_Resolve: 3848 bytes, called by Present between Sync and KickOff
+824D92B8  -         D3DDevice_BeginVertices: not linked (no code of the library uses VerticesRingEnd, 0x3550/0x3554)
+824D9758  -         D3DDevice_DrawVerticesUP: not linked
+824D9D08  826B6B60  D3DDevice_DrawVertices: LP3/XMOWU 1.00
+824DA0F0  826B6F50  D3DDevice_DrawIndexedVertices: LP3/XMOWU 1.00
+8263ED90  -         D3DDevice_EndIndexedVertices: not linked
+8263F2B8  -         D3DDevice_DrawIndexedVerticesUP: not linked
+824EFA58  826B1DE8  D3DDevice_SetPredication: LP3/XMOWU 1.00
+# State
+824D2640  826BA620  D3DDevice_SetTexture: LP3/XMOWU 1.00
+824DDFE0  826AC9D8  D3DDevice_SetStreamSource: LP3/XMOWU 1.00; stride byte at +12704+stream
+824DE188  826ACB80  D3DDevice_SetIndices: LP3/XMOWU 1.00
+824D4B48  826B43A8  D3DDevice_SetVertexDeclaration: 24 bytes, stw +0x2ED8 (N&B 0x2E30 + 168)
+824DE730  826AD1F0  D3DDevice_SetViewport: calls D3D_SetViewport 826ACF88; called by SetSurfaceInfo 826AD290
+824DE4B8  826ACF88  D3D_SetViewport: LP3/XMOWU 1.00
+82636E40  826ACAF8  D3DDevice_GetStreamSource: 136 bytes, one caller; reads the stride byte +12704+stream that SetStreamSource writes
+824DDEE0  826AC8E0  D3DDevice_SetScissorRect: LP3/XMOWU 1.00
+824DB8C8  826AA328  D3D_SetSurfaceClip: LP3 1.00
+824DE868  826AD320  D3DDevice_SetRenderTarget: LP3/XMOWU 1.00
+824DEBD0  826AD670  D3DDevice_SetDepthStencilSurface: LP3/XMOWU 1.00
+824DE7D0  826AD290  D3D_SetSurfaceInfo: LP3 1.00; calls SetViewport 826AD1F0
+824D4630  826B4018  D3DDevice_SetPixelShader: LP3/XMOWU 1.00
+824D4930  826B41D8  D3DDevice_SetVertexShader: LP3/XMOWU 1.00
+824D4470  826B3E30  D3DDevice_SetVertexShaderConstantB: addi 2528 (the vertex bool block)
+824D44D0  826B3E90  D3DDevice_SetPixelShaderConstantB: addi 2532
+824D3FE0  826ACE90  D3D_CleanupGprAllocationSetup: called by Swap and XenonGpu_Initialize (LP3's note) and by the clear code
+824DE3C0  -         D3D_ResetAllState: not identified (XMOWU's 0.88 lead is 826ACE90, CleanupGprAllocationSetup here)
+# Shaders
+824D6010  826B49F8  D3DDevice_CreatePixelShader: LP3/XMOWU 1.00
+824D6120  826B4BE0  D3DDevice_CreateVertexShader: LP3/XMOWU 1.00
+824D4C50  826B44B0  D3DDevice_CreateVertexDeclaration: LP3 1.00
+824D4838  826B4AE8  XGRegisterVertexShader: LP3/XMOWU 1.00
+826375A0  826B3FE0  XGRegisterPixelShader: LP3/XMOWU 1.00
+# Resources
+824DB210  826BB720  D3D_LockResource: called by LockSurface 826B9A48, VertexBuffer_Lock 826BBAE8, IndexBuffer_Lock 826BBB38
+824DB448  826BA840  D3D_UnlockResource: tail-called by VertexBuffer_Unlock 826BABE8, ConstantBuffer_Unlock 826BACA8, ArrayTexture_UnlockRect 826B8870
+824DB760  826BBAE8  D3DVertexBuffer_Lock: 80 bytes, calls LockResource
+824DB7B0  826BABE8  D3DVertexBuffer_Unlock: LP3 1.00, b UnlockResource
+824DB870  826BBB38  D3DIndexBuffer_Lock: calls LockResource; LP3 0.67
+824DB8B8  826BACA8  D3DConstantBuffer_Unlock: LP3 1.00, b UnlockResource
+824DB698  826BAB20  D3DDevice_CreateVertexBuffer: LP3/XMOWU 1.00
+824DB7C0  826BABF8  D3DDevice_CreateIndexBuffer: LP3 1.00
+824DB028  826BB500  D3DResource_Destroy: clears the HiZ owner 0x8375C3E8 (stw), BlockOnFence; LP3 0.63, XMOWU 0.68 (same address)
+824DB550  826BAAA8  D3DResource_AddRef: LP3/XMOWU 1.00
+824DB5C8  826BBA68  D3DResource_Release: LP3/XMOWU 1.00
+824DAF98  826BA7B0  D3DResource_GetType: LP3/XMOWU 1.00
+824D23F8  826BA408  D3DDevice_CreateSurface: HiZ owner 0x8375C3E8; LP3/XMOWU 0.75 (same address)
+824D22D8  826BA2E8  D3DDevice_CreateTexture: LP3/XMOWU 1.00
+824D1B18  826B9C60  D3D_SetTextureHeader: LP3 1.00
+824D2090  826BA1E0  D3DTexture_GetSurfaceLevel: LP3 0.59
+824D2080  826BA1C8  D3DBaseTexture_GetLevelCount: LP3 1.00
+824D06E8  826B8870  D3DArrayTexture_UnlockRect: 24 bytes, the texture's +48/+32 addresses, b UnlockResource
+824D0700  -         D3DSurface_UnlockRect: no second 24-byte UnlockResource tail-caller
+824D25B8  -         D3DSurface_LockRect: not identified (Lock2DSurface's callers are the two thunks below)
+8263E958  -         D3DArrayTexture_LockRect: 826BA2B8 (r4=0, r5..r9 shifted) feeds the hooked Lock2DSurface; left to the guest
+824D2148  -         D3DLineTexture_LockRect: 826BA298 (slice 0, level 0) feeds the hooked Lock2DSurface; left to the guest
+824D2520  826BA540  D3DSurface_GetDesc: calls Get2DSurfaceDesc 826B9360
+824D25D8  826BA5D8  D3DVolume_GetDesc: calls Get3DSurfaceDesc 826B9460
+824D19E0  826B9B20  D3D_Lock2DSurface: calls LockSurface 826B9A48; LP3 1.00
+824D1918  826B9A48  D3D_LockSurface: called by Lock2DSurface, calls LockResource
+824D0650  826B8738  D3D_GetTextureDimensions: LP3 1.00
+8263DCA8  826B87D0  D3D_GetGpuTextureDimensions: LP3 1.00
+824D0788  826B8888  D3D_BlockSizeOfGpuFormat: LP3/XMOWU 1.00, sigmatch
+824D0820  826B8920  D3D_GetMaxMipLevels: LP3 1.00
+824D08A8  826B89A8  D3D_AlignTextureDimensions: LP3 1.00
+824D09C8  826B8AC8  D3D_FindTextureSize: LP3 1.00
+824D0D38  826B8E38  D3D_GetMipTailLevelOffsetCoords: LP3 1.00
+824D0E90  826B8F90  D3D_GetLevelLayout: LP3 0.68
+824D1458  826B9560  D3D_GetSubresourceLayout: called by Resolve 826B5C58; LP3 0.48
+824D1258  826B9360  D3D_Get2DSurfaceDesc: LP3 1.00
+8263E970  826BA1D8  D3D_Get2DSurfaceDesc_Thunk: b 826B9360
+824D1358  826B9460  D3D_Get3DSurfaceDesc: LP3 1.00
+8263E978  826BA2D8  D3D_Get3DSurfaceDesc_Thunk: b 826B9460
+# Not found or not linked (listed, not guessed)
+82244B18  -         D3DDevice_GetViewport
+824D2160  -         D3DCubeTexture_GetCubeMapSurface
+824D2228  -         D3DVolumeTexture_GetVolumeLevel
+824D2620  -         D3DVolume_LockBox
+824D1A70  -         D3D_Lock3DSurface: 826B9BB0 calls LockSurface too; not confirmed
+8255A200  -         D3D_CDevice_BeginRingManual
+824DA9C0  -         D3DDevice_DrawIndexedTessellatedVertices
+824EFBC8  826B1F58  BeginTiling (raw): stw r5,12924(r3); Flags +13364, Z +13392, stencil +13396 (30/11)
+824F0150  826B25B8  EndTiling (raw): reads TileRects +12928, two Resolve 826B5C58 calls (30/11)

@@ -1,0 +1,23 @@
+# lp2-nx: named functions and function boundaries of Lost Planet 2 (docs/lp2-notes.md, "Code generation").
+[functions]
+# First codegen (2026-11-29): three "b <target> ... target not in any function" (UnresolvedCall), each a function reached
+# only by a tail jump from another function, lying right after a function-ending b / bctr (tools/ppc_dis.py):
+#   0x827326A0 from 0x825486E8 (after the `b 0x8273264C` at 0x8273269C): `cmplwi cr6,r3,0; beqlr cr6; rlwinm r11,r3,0,0,29`.
+#   0x826EB248 from 0x826EB254 (after the `b 0x826EB210` at 0x826EB244): `addi r3,r3,8; b 0x826E9B80` (this-adjust thunk).
+#   0x83080CF0 from 0x830559C8 (after the bctr at 0x83080CEC): `lbz r11,25(r3); cmplwi cr6,r11,16` ... a switch.
+"0x827326A0" = { }
+"0x826EB248" = { }
+"0x83080CF0" = { }
+# Second codegen: "Unresolved conditional branch" (warnings, the run passed): the target is a `li r3,0; blr` tail that no
+# function covers, so the branch is not resolved.
+#   0x82899A58 (after the bctr at 0x82899A54): `lwz r11,8(r3); cmplwi; bne 0x82899A6C; li r3,0 (0x82899A64); blr`; the
+#     function at 0x82899A6C `bge cr6, 0x82899A64` (from 0x82899A70 and 0x82899A84) jumps back into it.
+#   0x82BD5E5C inside 0x82BD5E00 (`li r3,0; blr` after the `beq cr6,0x82BD5E64` chain): `bne cr6, 0x82BD5E5C` from 0x82BD5EC4.
+"0x82899A58" = { }
+# 0x82BD5E5C removed in boot2: it is inside the function 0x82BD5E30 (app/overrides.toml, end 0x82BD5EF8).
+# boot10 (2026-11-30): "Call to invalid or unregistered function 0x82774FD0" at the title screen (~60 s). A vtable-call
+# thunk (`lwz r11,0(r3); lwz r10,136(r11); mtctr r10; bctr`) right after its twin 0x82774FC0 (slot 132), so codegen
+# folded it into 0x82774FC0; only reached as a callback built in code (lis/addi r5 at 0x827775A0), not from image data,
+# so the 265-target data scan missed it. A whole-image lis+addi/ori scan (scratchpad lp2_codeptr.py) found no other
+# far-referenced code address missing a start (the other 17 hits are switch case labels right after their own bctr).
+"0x82774FD0" = { }

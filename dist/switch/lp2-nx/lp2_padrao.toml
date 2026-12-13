@@ -1,0 +1,11 @@
+# Your defaults: RESTORE DEFAULTS in the game's menu puts these values back (read at each restore, no rebuild).
+# FACTORY SETTINGS ignores this file. Only menu keys count; a key not listed uses the port's compiled default.
+msaa_level = 1
+frame_cap = "30"
+input_xbox_layout = false
+input_joycon_sideways = true
+input_joycon_sideways_stick = true
+banjo_renut_render_height_handheld = 540
+lp2_show_fps = true
+input_rumble = false
+lp2_cpu_boost_mhz = 0
