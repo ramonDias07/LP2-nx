@@ -82,9 +82,9 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 
 **Resolução dinâmica** (configuração incluída: ligada no portátil e na TV): na TV, a imagem 3D se move entre 540 e 1080 linhas (540/675/810/945/1080) com saída 1080p; no portátil, entre 540 e 720 (540/585/630/675/720) com saída 720p; ela desce um degrau quando a GPU fica acima de 30 ms por quadro em média (no máximo uma mudança a cada 5 s) e sobe um degrau de cada vez após 3 s com folga. Upscaler e SMAA desligados na configuração incluída.
 
-**Clocks:** a base é a do próprio sistema (ou seu perfil sys-clk/HorizonOC); o port não trava os clocks. Se outra ferramenta continuar mudando-os, o boost do port pausa e a respeita. OFFICIAL GPU BOOST (só no portátil) pede o perfil oficial de 460 MHz da GPU do console; BOOST WITH RAM 1600 usa o modo oficial portátil da GPU 460 + RAM 1600.
+**Clocks:** a base é a do próprio sistema (ou seu perfil sys-clk/HorizonOC); o port não trava os clocks. Se outra ferramenta continuar mudando-os, o boost do port pausa e a respeita. No portátil, OFFICIAL GPU BOOST e BOOST WITH RAM 1600 (os dois ligados por padrão) usam o modo oficial do console, GPU 460 MHz + RAM 1600 MHz; na TV não fazem nada.
 
-**CPU BOOST / GPU BOOST** (menu; CPU 0/1224/1428/1581/1785, GPU 0/614/768; configuração incluída: CPU 1428, GPU 614): só sob carga (núcleo do jogo mais ocupado ≥ 90 % ou GPU ≥ 99 % por 1 s, ou abaixo de ~24 fps), rechecados a cada 3 s, e se desligam sozinhos. Com a resolução dinâmica ligada, o GPU boost espera a resolução já estar no degrau mais baixo, e a resolução não sobe enquanto o boost está ligado. Os boosts não tocam os clocks de memória.
+**CPU BOOST / GPU BOOST** (menu; CPU 0/1224/1428/1581/1785, GPU 0/614/768; configuração incluída: CPU 1428, GPU 614): só sob carga (núcleo do jogo mais ocupado ≥ 90 % ou GPU ≥ 99 % por 1 s, ou abaixo de ~24 fps), rechecados a cada 3 s, e se desligam sozinhos. Com a resolução dinâmica ligada, o GPU boost espera a resolução já estar no degrau mais baixo, e a resolução não sobe enquanto o boost está ligado.
 
 **LOAD BOOST** (ligado): enquanto o jogo espera pela compilação de shaders, a CPU vai a 1785 MHz (FastLoad do sistema) até os shaders ficarem prontos.
 
