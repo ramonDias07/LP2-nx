@@ -5,9 +5,7 @@ o código PowerPC do jogo para ARM64, e o desenho usa o **reNut**, um renderizad
 versão da [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base).
 
 > [!NOTE]
-> **Em produção e testes. Ainda não há release para baixar.** Este repositório tem o código-fonte do trabalho em
-> andamento. Testado até aqui no Switch: o capítulo 1 da campanha foi jogado até o fim, sem travamento, no melhor teste.
-> As partes seguintes ainda não foram testadas.
+> **Primeira release: v1.0.2.** LP2-nx, o port não oficial de **Lost Planet 2** para Nintendo Switch (Xbox 360), já está disponível para download no GitHub: https://github.com/ramonDias07/LP2-nx/releases/tag/v1.0.2. Este repositório contém o código-fonte do port (GPL-3.0). O jogo não vem nas releases — você precisa do seu próprio dump do disco do Xbox 360.
 
 [Instalação](#instalação) · [Estado](#estado-do-port) · [Créditos](#créditos-e-referências) · [English overview](#english-overview)
 
@@ -48,28 +46,47 @@ Todos os projetos de origem e suas licenças estão em [THIRD_PARTY_NOTICES.md](
 
 ## Instalação
 
-**Ainda sem release.** Quando houver, a ideia é seguir o mesmo formato do LP3-nx:
+Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.0.2:
 
-| O que | Para quê |
+| Arquivo | Conteúdo |
 | --- | --- |
-| `switch/lp2-nx/lp2-nx.nro`, `lp2.toml`, `lp2_padrao.toml` | O port e a configuração recomendada (o `lp2_padrao.toml` é o que o **RESTORE DEFAULTS** do menu carrega). |
-| Arquivos do jogo e caches de shaders | Gerados no PC a partir do seu próprio dump do disco de Xbox 360 (sem title update). Nada do jogo vem no repositório nem virá nas releases. |
+| `lp2-nx-v1.0.2.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (configuração recomendada, logs desligados), `lp2_padrao.toml` (usado pelo RESTORE DEFAULTS), `README.txt` |
+| `lp2-nx-chinese-v1.0.2.zip` | `switch/lp2-nx/chinese.dat`: texto e fonte em chinês simplificado. Opcional, só para o chinês. |
+| `lp2-nx-installer-v1.0.2.zip` | Instalador Windows (`portsetup.exe`) — necessário para a primeira instalação. |
 
-**Menu do port:** `+` e `−` juntos. **RESTORE DEFAULTS** volta para o `lp2_padrao.toml`. `L3 + R3` faz uma captura de
-diagnóstico.
+**Nova instalação**
+
+1. Copie a pasta `switch` de `lp2-nx-v1.0.2.zip` para a raiz do cartão SD (e a de `lp2-nx-chinese-v1.0.2.zip`, se quiser chinês).
+2. Em um PC Windows 10/11 x64 (~25 GB livres, 8 GB RAM), rode `portsetup.exe` de `lp2-nx-installer-v1.0.2.zip` com o seu próprio dump do disco do Xbox 360 de Lost Planet 2 (sem title update). Ele gera os arquivos do jogo e os caches de shaders. Os passos estão no `README.txt` do instalador.
+3. Copie a pasta `switch` gerada para o SD também, mesclando com a do passo 1.
+4. Inicie `lp2-nx.nro` (um forwarder é recomendado).
+
+**Menu do port:** `+` e `−` juntos. **RESTORE DEFAULTS** volta para o `lp2_padrao.toml`. `L3 + R3` faz uma captura de diagnóstico.
+
+**Reportando um bug:** defina `log_level = "info"` em `lp2.toml`, reproduza o bug e abra uma [issue](https://github.com/ramonDias07/LP2-nx/issues) com a pasta `switch/lp2-nx/logs`, seu `lp2.toml` e eventuais pastas `crash_reports`/`fatal_reports`. Volte para `"off"` depois. Inglês ou português estão bem.
 
 ## Estado do port
 
-| Área | Estado (código em andamento, testes no Switch) |
+| Área | Estado (testes no Switch, release v1.0.2) |
 | --- | --- |
 | Progresso | Capítulo 1 da campanha jogado até o fim, sem travamento (melhor teste até aqui). As partes seguintes ainda não foram testadas. |
-| Desempenho | Gameplay na neve a 29–30 FPS (GPU 26–30 ms por quadro) no teste em que foi medido. As CGs pesadas ficaram em ~9 FPS. Uma medição em cenas diferentes deu média de 24,5 FPS e ainda não é conclusiva. |
-| Shaders | Na primeira vez em cada área há pausas de 1,6 a 3,7 s enquanto os shaders compilam (antes chegavam a 17,9 s). |
+| Desempenho | Resolução dinâmica ligada (incluída na configuração): portátil entre 540 e 720 linhas, TV entre 540 e 1080 (saída 720p portátil / 1080p na TV). No teste recente, gameplay a ~28–30 FPS no portátil com dinâmica ligada (1% low de 15–24 FPS). |
+| Shaders | Na primeira vez em cada área o jogo pausa com o aviso "COMPILING NEW SHADERS" e uma contagem regressiva; visitas seguintes à mesma área não pausam. A compilação também roda em segundo plano durante a partida. |
 | Save | Salvar e o perfil funcionam, também com o código de rede ligado. |
 | Som | Funciona (jogo e CGs). |
 | Idiomas | Inglês. Chinês simplificado funciona com o arquivo opcional `chinese.dat` (PRESS START e MAIN MENU ficam em inglês). |
-| Online | System Link / Live pelo servidor do Xenia Canary Netplay **ainda não funciona** (nenhuma sala é criada nem encontrada); em investigação. |
+| Online | System Link / Live pelo servidor do Xenia Canary Netplay **não funciona** (nenhuma sala é criada nem encontrada no Switch). |
 | Problemas conhecidos | Akrids mortos ficam brancos/prateados. As transições ficam pretas no lugar da animação. Engasgos de compilação de shaders em áreas novas. Limite de memória. |
+
+## Resolução, clocks e boosts
+
+**Resolução dinâmica** (configuração incluída: ligada no portátil e na TV): na TV, a imagem 3D se move entre 540 e 1080 linhas (540/675/810/945/1080) com saída 1080p; no portátil, entre 540 e 720 (540/585/630/675/720) com saída 720p; ela desce um degrau quando a GPU fica acima de 30 ms por quadro em média (no máximo uma mudança a cada 5 s) e sobe um degrau de cada vez após 3 s com folga. Upscaler e SMAA desligados na configuração incluída.
+
+**Clocks:** a base é a do próprio sistema (ou seu perfil sys-clk/HorizonOC); o port não trava os clocks. Se outra ferramenta continuar mudando-os, o boost do port pausa e a respeita. OFFICIAL GPU BOOST (só no portátil) pede o perfil oficial de 460 MHz da GPU do console; BOOST WITH RAM 1600 usa o modo oficial portátil da GPU 460 + RAM 1600.
+
+**CPU BOOST / GPU BOOST** (menu; CPU 0/1224/1428/1581/1785, GPU 0/614/768; configuração incluída: CPU 1428, GPU 614): só sob carga (núcleo do jogo mais ocupado ≥ 90 % ou GPU ≥ 99 % por 1 s, ou abaixo de ~24 fps), rechecados a cada 3 s, e se desligam sozinhos. Com a resolução dinâmica ligada, o GPU boost espera a resolução já estar no degrau mais baixo, e a resolução não sobe enquanto o boost está ligado. Os boosts não tocam os clocks de memória.
+
+**LOAD BOOST** (ligado): enquanto o jogo espera pela compilação de shaders, a CPU vai a 1785 MHz (FastLoad do sistema) até os shaders ficarem prontos.
 
 ## Compilar a partir do código
 
@@ -118,16 +135,20 @@ Se o projeto for útil, deixe uma estrela no GitHub para acompanhar o repositór
 [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (ReXGlue static recompilation and
 the reNut Direct3D-level renderer on deko3d).
 
-**Work in progress: there is no release yet.** This repository holds the source of the port as it is being developed and
-tested. On the Switch, chapter 1 of the campaign was played to the end with no crash in the best test so far; later parts
-are not tested yet.
+**First release: v1.0.2.** Available at https://github.com/ramonDias07/LP2-nx/releases/tag/v1.0.2. This repository holds
+the port's source code (GPL-3.0). The game itself is not included — you need your own dump of the Xbox 360 disc.
 
-**Status (Switch tests):** snow gameplay at 29–30 FPS (GPU 26–30 ms per frame) where it was measured; heavy CGs at ~9 FPS;
-a run over different scenes averaged 24.5 FPS (not conclusive). First visits to an area pause for 1.6–3.7 s while shaders
-compile. Saving and the profile work, also with the online code on. Audio plays (game and CGs). Chinese (Simplified) works
-with an optional `chinese.dat` (PRESS START and MAIN MENU stay in English). Online (System Link / Live over Xenia Canary
-Netplay's server) **does not work yet**. Known issues: dead Akrids turn white/silver, transitions are black instead of
-animated, shader compile stutters in new areas, memory limit.
+**What's in this release:** PGO + LTO build; shader compilation notice with a countdown on the first visit to each area
+(later visits do not pause); dynamic resolution — handheld 540–720, docked 540–1080 (720p handheld / 1080p docked output);
+optional Simplified Chinese (3DM V1.1 translation plus Noto Sans SC font); port menu (`+` and `−` together) with resolution,
+frame rate cap, MSAA, motion blur, language, controls and clock settings; achievements/names.toml (PortZone).
+
+**Status (Switch tests):** chapter 1 of the campaign was played to the end with no crash in the best test so far; later parts
+are not tested yet. Handheld gameplay at ~28–30 FPS with dynamic resolution on (1% low 15–24 FPS). Saving and the profile
+work, also with the online code on. Audio plays (game and CGs). Chinese (Simplified) works with an optional `chinese.dat`
+(PRESS START and MAIN MENU stay in English). Online (System Link / Live over Xenia Canary Netplay's server) **does not work
+yet** — no room is created or found on the Switch. Known issues: dead Akrids turn white/silver, transitions are black instead
+of animated, shader compile stutters in new areas, memory limit.
 
 **Menu:** press `+` and `−` together. RESTORE DEFAULTS reads `lp2_padrao.toml`. `L3 + R3` = diagnostic capture.
 
