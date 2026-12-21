@@ -63,7 +63,7 @@ REXCVAR_DEFINE_INT32(banjo_renut_dynamic_docked_high, 1080, "Nuts&Bolts/Graphics
                      "docked display's own size, 900 before night_gpu5)")
     .range(360, 1080)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(banjo_renut_dynamic_steps, 4, "Nuts&Bolts/Graphics",
+REXCVAR_DEFINE_INT32(banjo_renut_dynamic_steps, 3, "Nuts&Bolts/Graphics",
                      "banjo_renut_dynamic_resolution (night_gpu5, the user's request): heights between each range's low "
                      "and high, evenly spaced (multiples of 36: 576 612 648 684 handheld 540-720; 1008 1044 docked "
                      "972-1080); the "
@@ -75,22 +75,24 @@ REXCVAR_DEFINE_INT32(banjo_renut_dynamic_steps, 4, "Nuts&Bolts/Graphics",
 // quarter-size target's edge then rounds to the nearest pixel (RenderScale::Coord), half a pixel off at most.
 // vivapinata-nx (2026-11-12, the owner: 6 steps, then "Yes, port the grid"): 540-720 has room for only 4 heights on 36
 // lines; Viva's built-in settings take 18 handheld (app/vivapinata_switch_defaults.toml).
-REXCVAR_DEFINE_INT32(sasrt_dynamic_lines_handheld, 36, "Nuts&Bolts/Graphics",
+REXCVAR_DEFINE_INT32(sasrt_dynamic_lines_handheld, 45, "Nuts&Bolts/Graphics",
                      "banjo_renut_dynamic_resolution: the handheld steps are multiples of this many lines (9 to 72, a "
                      "multiple of 9; 36 banjo's; from sasrt-nx)")
     .range(9, 72)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(sasrt_dynamic_lines_docked, 36, "Nuts&Bolts/Graphics",
+REXCVAR_DEFINE_INT32(sasrt_dynamic_lines_docked, 45, "Nuts&Bolts/Graphics",
                      "banjo_renut_dynamic_resolution: the docked steps are multiples of this many lines (9 to 72, a "
                      "multiple of 9; 36 banjo's; from sasrt-nx)")
     .range(9, 72)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_DOUBLE(banjo_renut_dynamic_up_s, 1.0, "Nuts&Bolts/Graphics",
+REXCVAR_DEFINE_DOUBLE(banjo_renut_dynamic_up_s, 3.0, "Nuts&Bolts/Graphics",
                       "banjo_renut_dynamic_resolution: seconds in a row the high height must be predicted to fit (and "
                       "since the last change) before it is taken again (0.1 to 600; 1 = quick, the user's choice)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// banjo-nx (2026-10-28): 34.5 (the user's choice; a decimal key since then), 40 before.
-REXCVAR_DEFINE_DOUBLE(banjo_renut_dynamic_gpu_ms, 34.5, "Nuts&Bolts/Graphics",
+// banjo-nx (2026-10-28): 34.5 (the user's choice; a decimal key since then), 40 before. lp2-nx t72 (2026-12-20, like
+// di-nx t54): 30.0, 90 % of the 33.3 ms frame; 34.5 stepped down only after the frame rate had fallen. The same values
+// in app/katamari_switch_defaults.toml, which is applied over these.
+REXCVAR_DEFINE_DOUBLE(banjo_renut_dynamic_gpu_ms, 30.0, "Nuts&Bolts/Graphics",
                       "banjo_renut_dynamic_resolution: the GPU's time a frame (ms, a moving average) above which the low "
                       "height is taken (10 to 200)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);

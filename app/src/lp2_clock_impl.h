@@ -103,6 +103,11 @@ namespace plume {
 bool Deko3DCompileBoostActive();  // lp2-nx t69 (plume_deko3d.h): LOAD BOOST's FastLoad is on
 }
 
+namespace renut::gpu {
+bool DynamicResolutionCanStepDown();     // lp2-nx t73 (render/surfaces.cpp): a lower dynamic resolution step is left
+int32_t DynamicResolutionLinesNow();     // the 3D's lines now (0: dynamic resolution off)
+}
+
 namespace lp2::clock {
 namespace {
 
@@ -620,6 +625,17 @@ void TickGpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       gg.acc.Reset();
       const int64_t low = g_low_since.load(std::memory_order_relaxed);
       if (avg < kLoadPct && (low == 0 || now - low < kStartWinNs)) return;
+      // lp2-nx t73 (the user 20/12, as di-nx t53): the dynamic resolution steps down first; the GPU boost starts at
+      // the lowest step, or when the frame rate is already low (the ~24 fps rule above). The CPU boost is not held.
+      if ((low == 0 || now - low < kStartWinNs) && renut::gpu::DynamicResolutionCanStepDown()) {
+        static int held_logged = 0;
+        if (held_logged < 20) {
+          ++held_logged;
+          REXLOG_INFO("[LP2 clock] GPU boost held (load {:.1f}%): dynamic resolution at {} lines steps down first", avg,
+                      renut::gpu::DynamicResolutionLinesNow());
+        }
+        return;
+      }
     } else {
       const int64_t since = g_need_since.load(std::memory_order_relaxed);
       if (since == 0 || now - since < kNeedNs) return;

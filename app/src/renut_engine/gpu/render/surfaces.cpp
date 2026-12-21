@@ -66,6 +66,10 @@ REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
 // ssasr-nx (2026-11-26, batch 4 #17): CaptureStackHeaders latches it (banjo_renut_tuning.cpp defines it).
 REXCVAR_DECLARE(bool, blur_renut_stack_surface_headers);  // banjo_renut_tuning.cpp
 
+namespace lp2::clock {
+bool GpuActive();  // lp2-nx t74: lp2_clock_impl.h (the GPU boost on now)
+}
+
 namespace renut::gpu {
 extern plume::RenderTexture *g_lp2_slot_owner[kTextureDescriptorCount];  // lp2-nx (t38): backend/video.cpp
 
@@ -994,6 +998,19 @@ REXCVAR_DEFINE_BOOL(sasrt_dynamic_up_memory, true, "SASRT/Graphics",
                     "targets free above sasrt_memory_low_mb (the 3D's set now times the pixel ratio)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// lp2-nx t73 (the user 20/12, as di-nx t53): the dynamic resolution has a lower step to take (its switch is on, a
+// range of 2 steps or more, not at the lowest). lp2_clock_impl.h holds the GPU boost while so.
+bool DynamicResolutionCanStepDown() {
+  const int count = g_dynamic_active.load(std::memory_order_relaxed);
+  return count >= 2 && std::clamp(g_dynamic_step.load(), 0, count - 1) > 0;
+}
+int32_t DynamicResolutionLinesNow() {
+  const int count = g_dynamic_active.load(std::memory_order_relaxed);
+  if (count < 1)
+    return 0;
+  return g_dynamic_steps[g_dynamic_docked ? 1 : 0][std::clamp(g_dynamic_step.load(), 0, count - 1)];
+}
+
 void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   const int mode = g_dynamic_docked ? 1 : 0;
   const int count = g_dynamic_active.load(std::memory_order_relaxed);  // rr6-nx (2026-11-22): 0 while its switch is off
@@ -1018,7 +1035,11 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   const int32_t *heights = g_dynamic_steps[mode];
   const double current = double(heights[step]);
   double budget = DynamicGpuMs();
+  const double base_budget = budget;
   // sasrt-nx (2026-11-09, sasrt_dynamic_cpu_aware; port 52): the CPU side's time a frame, when longer, as the budget.
+  // lp2-nx t72 (2026-12-20, the user: "o fps acaba caindo"; teste78/79): raised at most to the 30 fps frame (33.3 ms).
+  // Above it the GPU kept a height over the frame while the CPU was slow too, and the GPU shares the memory bus with
+  // the CPU, so fewer pixels still help such a frame.
   static const bool cpu_aware = REXCVAR_GET(sasrt_dynamic_cpu_aware);
   if (cpu_aware) {
     static double cpu_average = 0.0;
@@ -1026,11 +1047,13 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
     const double cpu_side = std::max(fs.render_thread_known ? fs.render_thread_ms : 0.0, fs.cpu_ms);
     if (cpu_side > 0.0)
       cpu_average = cpu_average > 0.0 ? cpu_average * 0.94 + cpu_side * 0.06 : cpu_side;
-    budget = std::max(budget, cpu_average);
+    budget = std::max(budget, std::min(cpu_average, 1000.0 / 30.0));
   }
   // sasrt-nx (2026-11-09, sasrt_dynamic_up_room_ms): the predicted time a step up must stay at or under.
+  // lp2-nx t72: from banjo_renut_dynamic_gpu_ms itself, not the CPU-raised budget (a slow CPU frame let the next height
+  // be predicted up to 33.5 ms and taken: the 648/684 back and forth of teste78).
   static const double up_room = REXCVAR_GET(sasrt_dynamic_up_room_ms);
-  const double up_limit = up_room > 0.0 ? budget - up_room : budget * 0.85;
+  const double up_limit = up_room > 0.0 ? base_budget - up_room : base_budget * 0.85;
   // The time a step is predicted to take: the average times the pixel ratio.
   const auto predicted = [&](int s) {
     const double r = double(heights[s]) / current;
@@ -1073,7 +1096,10 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
                   "{} MB (sasrt_dynamic_up_memory)", heights[step + 1], free_mb, need_mb,
                   banjo::renut_gpu::MemoryLowMarkMb());
     }
-    if (predicted(step + 1) > up_limit || banjo::renut_gpu::MemoryLow() || !memory_ok)  // port 58: the governor
+    // lp2-nx t74 (teste81): no step up while the GPU boost is on: its faster frames (21-23 ms at 614 MHz) read as
+    // room, the step up came back down 6-12 s later and kept the boost on longer (540 <-> 585 back and forth).
+    if (predicted(step + 1) > up_limit || banjo::renut_gpu::MemoryLow() || !memory_ok ||
+        lp2::clock::GpuActive())  // port 58: the governor
       fits_since = now;
     if (since >= up_seconds && std::chrono::duration<double>(now - fits_since).count() >= up_seconds) {
       next = step + 1;
