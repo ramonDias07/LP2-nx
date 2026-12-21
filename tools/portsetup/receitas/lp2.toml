@@ -1,0 +1,68 @@
+# Receita do port Lost Planet 2 (base renut_nx, lp2-nx) - Xbox 360.
+# Fonte: Lost Planet 2\trabalho (ESTADO_LP2.txt, game_root-sha256.csv, scripts\lp2_extract_shaders.py) e lp2-nx\tools
+# (renut_shader_dump.py, renut_release_shaders.py, deko3d_shaders.py, deko3d_glsl_opt.py, deko3d_shader_package.py).
+# Mesma cadeia do LP3 (renut), com tres diferencas: o XenosRecomp do proprio lp2-nx, o deko3d_glsl_opt.py anterior a
+# 25/11 (fetch_hi = false) e o pacote deko3d_glsl.bin "BDKG" v1 no lugar do shaders_all.pak.
+# deko3d_shaders.bin nao vai: o NRO compila os DKSH na pausa (t71).
+
+[game]
+id        = "lp2"
+title     = "Lost Planet 2 (Xbox 360)"
+folder    = "lp2-nx"        # sdmc:/switch/lp2-nx/ no cartao (lp2-nx.nro, game_root\, deko3d_glsl.bin)
+nro_version = "1.0.2"
+need_gb   = 10              # medido 19/12: game_root 6,7 GB + pico de trabalho 2,0 GB
+done_message = "Put lp2-nx.nro and the other files of the release next to it if they are not there yet."
+
+[disc]
+xex        = "default.xex"
+xex_sha256 = "7f8c9f8cace2eb721b8fe1c2192be77d7db6e9c0197dad03c1420d012a0813c4"   # Title ID 434307ED, versao 0.0.0.2
+hint       = "Use the original Xbox 360 release of Lost Planet 2 without a title update applied (plain .iso, not CCI, GOD or ZAR)."
+
+# game_root = a arvore do disco sem $SystemUpdate (3112 arquivos; game_root-sha256.csv do LP2)
+[[copy]]
+from = "default.xex"
+to   = "default.xex"
+[[copy]]
+from = "AvatarAssetPack"
+to   = "AvatarAssetPack"
+[[copy]]
+from = "nxeart"
+to   = "nxeart"
+[[copy]]
+from = "nativeXenon/**"
+to   = "nativeXenon/"
+
+[extract]
+extractor   = "mtf-arc"
+roots       = ["nativeXenon"]
+scan_xex    = true
+min_shaders = 42800          # medido 19/12: 42816 do disco
+# reference_dir = ""
+
+[translate]
+backend        = "renut-pak"
+xenosrecomp    = "tools/lp2/XenosRecomp.exe"   # build do lp2-nx (app\out\pc\xenos_recomp)
+shader_common  = "data/shader_common_lp2.h"
+spirv_cross    = "tools/spirv-cross.exe"
+early_alpha    = "builtin"
+glsl_opt       = "builtin"
+fetch_hi       = false                         # deko3d_glsl_opt.py do lp2-nx: so as constantes de fetch 0-7
+max_failures   = 50                            # deko3d_shaders.py segue sem os que nao convertem; o pack.expect confere o total
+batch_size     = 6000
+tries          = 2
+ram_per_job_mb = 1000
+
+[pack]
+format = "bdkg"
+out    = "deko3d_glsl.bin"
+zstd   = "tools/zstd/zstd.exe"   # zstd 1.5.7 do msys2, o mesmo do deko3d_shader_package.py: o dicionario sai igual
+level  = 19
+extra_glsl = "data/lp2_runtime_glsl"  # 5 shaders que o jogo monta em execucao (nao estao no disco)
+expect = 42819                   # entradas do deko3d_glsl.bin da v1.0.2
+
+[[expect]]
+file   = "deko3d_glsl.bin"
+sha256 = "7549dc5fba42bdaed6c86fc1513d318205e745622679cafe2d02091f60f5e1a3"   # o da release v1.0.2 (133231112 bytes)
+
+[[extra]]
+from = "lp2-nx.nro"

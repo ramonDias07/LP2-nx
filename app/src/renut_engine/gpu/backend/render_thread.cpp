@@ -1501,6 +1501,7 @@ void ShaderHold() {
   g_shader_hold_left.store(backlog + flight, std::memory_order_relaxed);
 #if defined(PLUME_DEKO3D)
   plume::Deko3DHurryCompiles(true);  // the compile rests are lifted for the hold (balanced below)
+  plume::Deko3DCompileHold(true);  // lp2-nx t68: the extra uam threads compile meanwhile (balanced below)
   rex::audio::nx::SetOutputHold(true);  // lp2-nx t37: the sound waits with the game (balanced below)
 #endif
   const Clock::time_point start = Clock::now();
@@ -1556,6 +1557,7 @@ void ShaderHold() {
   }
 #if defined(PLUME_DEKO3D)
   plume::Deko3DHurryCompiles(false);
+  plume::Deko3DCompileHold(false);  // lp2-nx t68
   rex::audio::nx::SetOutputHold(false);
 #endif
 #if defined(__SWITCH__)

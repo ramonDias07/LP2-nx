@@ -34,8 +34,14 @@ BC5_TYPELESS BC5_UNORM BC5_SNORM BC6H_TYPELESS BC6H_UF16 BC6H_SF16 BC7_TYPELESS 
 D24_UNORM_S8_UINT R10G10B10A2_UNORM R11G11B10_FLOAT R5G6B5_UNORM R5G5B5A1_UNORM R4G4B4A4_UNORM""".split()
 
 
+def unzst(path):
+    # lp2-nx 14/12: captures are written in 1 MB zstd frames (t46); decompressobj stops after the first frame.
+    with open(path, "rb") as f:
+        return zstandard.ZstdDecompressor().stream_reader(f, read_across_frames=True).read()
+
+
 def read_image(path):
-    raw = zstandard.ZstdDecompressor().decompressobj().decompress(open(path, 'rb').read())
+    raw = unzst(path)
     end = raw.index(b'\n')
     head = raw[:end].decode().split()
     fields = dict(zip(head[1::2], head[2::2]))
@@ -172,11 +178,11 @@ def cmd_images(args):
     only = set(int(x) for x in args.only.split(',')) if args.only else None
     scan = os.path.join(args.folder, 'scanout.rgba.zst')
     if os.path.exists(scan):
-        raw = zstandard.ZstdDecompressor().decompressobj().decompress(open(scan, 'rb').read())
+        raw = unzst(scan)
         end = raw.index(b'\n')
         f = raw[:end].decode().split()
         w, h, stride = int(f[2]), int(f[4]), int(f[6])
-        px = np.frombuffer(raw[end + 1:end + 1 + stride * h], np.uint8).reshape(h, stride)[:, :w * 4].reshape(h, w, 4)
+        px = np.frombuffer(raw[end + 1:end + 1 + stride * h].ljust(stride * h, b"\0"), np.uint8).reshape(h, stride)[:, :w * 4].reshape(h, w, 4)
         save_png(os.path.join(args.out, 'scanout.png'), px[..., :3] / 255.0)
         print('scanout:', raw[:end].decode())
     names = sorted(f for f in os.listdir(args.folder) if f.startswith('img_') and f.endswith('.bin.zst'))
@@ -215,7 +221,7 @@ def cmd_pixel(args):
 
 
 def cmd_draw(args):
-    raw = zstandard.ZstdDecompressor().decompressobj().decompress(open(os.path.join(args.folder, 'draws.bin.zst'), 'rb').read())
+    raw = unzst(os.path.join(args.folder, 'draws.bin.zst'))
     off = 0
     head = struct.Struct('<4sIIIIIQQ')
     while off < len(raw):

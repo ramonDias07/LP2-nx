@@ -416,7 +416,12 @@ int Deko3DCompileCore();
 void (*Deko3DCompileThreadPlacer())();
 int Deko3DCompilePriority();
 int Deko3DBackgroundCompileShare();  // banjo_deko3d_background_compile_share (2026-10-23)
+// lp2-nx (t68): uam threads in all (1-3) during a shader hold or a compile a draw waits for (lp2_shader_threads_hold),
+// and in play (lp2_shader_threads_game). The extra ones take only the compiles a thread waits for.
+int Deko3DHoldCompileThreads();
+int Deko3DGameCompileThreads();
 bool Deko3DCompileWaitBoostOn();  // banjo_deko3d_compile_wait_boost (2026-10-23)
+bool Deko3DGameFastCompiles();    // lp2-nx t69: lp2_shader_game_fast
 bool Deko3DFastFirstCompileOn();  // banjo_deko3d_fast_first_compile (port 56, from mk9-nx)
 bool Deko3DAsyncCacheReadsOn();  // banjo_deko3d_async_cache_reads (2026-10-23)
 void CountDrawnResolve();
@@ -426,7 +431,10 @@ void CountSmaa();  // banjo_renut_smaa: a frame done
 int32_t RenderHeightHandheld();
 int32_t RenderHeightDocked();
 int32_t DisplayHeightDocked();
+int32_t OutputHeightHandheld();  // lp2-nx t57: 1080, 720, 612, 540, 480 or 360
+int32_t OutputHeightDocked();    // lp2-nx t57: 1440, 1080, 900, 720, 612, 540, 480 or 360
 int UpscaleFilter();
+int UpscaleSharpness();  // lp2-nx (2026-12-14): CAS sharpness 0..100
 bool HostMipsOn();  // banjo_renut_host_mips (read at start)
 void CountUiUpscale(bool scaled);
 // A UI depth target filled (true), or a draw that kept a depth target smaller than its colour target (false).

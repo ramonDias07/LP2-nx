@@ -423,11 +423,30 @@ REXCVAR_DEFINE_BOOL(banjo_renut_host_mips, true, "Banjo/Enhancements",
                     "the guest's 1x texture would (Renut's, made for 1440p and 4K). Off (2026-10-21, NOT exact above "
                     "1x): level 0 only, as at 1x and in handheld mode; the console log of 36z had it at 4 ms a docked "
                     "frame (\"resolve host mip levels\")");
+REXCVAR_DEFINE_INT32(lp2_output_height_handheld, 720, "Banjo/Enhancements",
+                     "lp2-nx (2026-12-14, from lp3-nx 13/12; the menu standard: OUTPUT RESOLUTION): the image sent to the "
+                     "handheld screen. 720 = 1280x720; 540 = the swapchain made at 960x540 (the frame and HUD still drawn "
+                     "at 720, the present scales them down; the console scales it up to the screen). lp2-nx t57 (the "
+                     "xmow-nx standard 14/12): 1080, 720, 612, 540, 480 or 360, at once; 1080 is above the screen's own "
+                     "and is refused (720) without the memory for it")
+    .range(360, 1080);
+REXCVAR_DEFINE_INT32(lp2_output_height_docked, 1080, "Banjo/Enhancements",
+                     "lp2-nx t57 (the xmow-nx standard 14/12: OUTPUT RESOLUTION docked, at once): the swapchain sent to "
+                     "the TV: 1440, 1080, 900, 720, 612, 540, 480 or 360 lines (16:9). The HUD stays at "
+                     "banjo_renut_display_height_docked's size (next start); 1440 is refused (1080) without the memory")
+    .range(360, 1440);
 REXCVAR_DEFINE_INT32(banjo_renut_upscale_filter, 0, "Banjo/Enhancements",
                      "The scaling of the 3D image from banjo_renut_render_height_* to the display's resolution "
                      "(2026-10-21): 0 = bilinear (one sample a pixel: the cheapest; the user's choice, every config), "
-                     "1 = bicubic Catmull-Rom (five bilinear samples a pixel, sharper)")
-    .range(0, 1);
+                     "1 = bicubic Catmull-Rom (five bilinear samples a pixel, sharper); lp2-nx (2026-12-14, the menu's "
+                     "UPSCALER): 2 = AMD CAS with resize (12 loads, sharpened by banjo_renut_upscale_sharpness), "
+                     "3 = AMD FSR1: EASU into an intermediate image then RCAS (0.2 stops), as the SDK presenter of xmow-nx/lp3-nx; "
+                     "lp2-nx t57 (the xmow-nx standard: UPSCALER OFF): 4 = no filtering (nearest texel)")
+    .range(0, 4);
+REXCVAR_DEFINE_INT32(banjo_renut_upscale_sharpness, 0, "Banjo/Enhancements",
+                     "lp2-nx (2026-12-14, the menu's UPSCALER SHARPNESS, as B3's): CAS's additional sharpness in percent (0 as the SDK presenter's present_cas_additional_sharpness) "
+                     "(banjo_renut_upscale_filter 2), read every frame")
+    .range(0, 100);
 REXCVAR_DEFINE_INT32(banjo_renut_diag_smaa_compare_s, 0, "Banjo/Diagnostics",
                      "banjo_renut_smaa comparison pictures (2026-10-21): every N seconds the same frame's 3D image "
                      "before and after SMAA (the HUD not drawn yet) as capturas/smaa_NNN_off.tga and _on.tga next to "
@@ -624,13 +643,44 @@ REXCVAR_DEFINE_INT32(banjo_deko3d_background_compile_share, 10, "Banjo/Enhanceme
                      "rest and is never held back. 100: no rests. Same pixels (the generic variant draws meanwhile). "
                      "2026-10-28: 10 (was 25): the c4 console runs compiled run-time variants without end (50 and 135 "
                      "a run, about 2.1 s each), a quarter of core 2 taken from saturated game cores");
+// lp2-nx (t68, test 74: the shader hold's dark screen at 20-30 % CPU, one uam thread compiling the prebuild's three
+// workers' shaders one at a time, ~350 ms each): uam threads in all. The extra ones take only the compiles a thread
+// waits for (the prebuild's, a draw's), never the background ones (those keep banjo_deko3d_background_compile_share).
+REXCVAR_DEFINE_INT32(lp2_shader_threads_hold, 3, "Banjo/Threads",
+                     "Shader compile (uam) threads in all, 1-3, during a shader hold (the game waits on the dark "
+                     "screen) or while a draw waits for a compile: the game's cores are idle then. 1: one thread, as "
+                     "before t68")
+    .range(1, 3)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// lp2-nx (t69, test 75, the user: compiles as fast as possible, in holds and in play, the game slower meanwhile): the uam threads'
+// priority, and whether the background compiles rest in play.
+REXCVAR_DEFINE_INT32(lp2_shader_compile_priority, 0x3A, "Banjo/Threads",
+                     "Priority of the shader compile (uam) threads while they compile (idle, they take no CPU). 0x3A: "
+                     "just above the game's own threads (0x3B), below its audio (0x2B) and kernel dispatch (0x2C): a "
+                     "compile goes first and the game slows meanwhile. 0x3B: shared with the game, as before t69. 0: "
+                     "banjo_deko3d_compile_priority")
+    .range(0, 0x3B)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(lp2_shader_game_fast, true, "Banjo/Threads",
+                    "In play, the background shader compiles (the specialised variants; the draws use the generic one "
+                    "meanwhile) never rest (banjo_deko3d_background_compile_share ignored) and the extra uam threads "
+                    "(lp2_shader_threads_game) take them too. false: as before t69")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(lp2_shader_threads_game, 2, "Banjo/Threads",
+                     "Shader compile (uam) threads in all, 1-3, while the game plays (the pipeline prebuild's compiles; "
+                     "the draws use the generic shader meanwhile). The extra ones run at the lowest priority an "
+                     "application gets. 1: one thread, as before t68")
+    .range(1, 3)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_async_cache_reads, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-23, the console's stutters on entering an area: hundreds of new pipelines, "
                     "each variant read from deko3d_shaders.bin on the card by the render thread): a variant the cache "
                     "file holds is read on the uam thread, ahead of the compiles, while the draw uses the shader's "
                     "generic variant (as banjo_deko3d_async_variants does for one that compiles). Same pixels");
-REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_wait_boost, false, "Banjo/Enhancements",
-                    // lp2-nx (2026-12-01): OFF by default: each FastLoad/Normal switch lets the system pull the CPU back to its base under the CPU BOOST (user test t61 on LP3, the overlay held 1785 only with it off).
+REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_wait_boost, true, "Banjo/Enhancements",
+                    // lp2-nx (t69, test 75, the user: compiles as fast as possible, in holds and in play, the game slower meanwhile): ON again: the boost now spans the whole shader hold (one switch in, one out), and the
+                    // CPU BOOST clock thread leaves the clocks alone while it is on (lp2::clock, Deko3DCompileBoostActive).
+                    // lp2-nx (2026-12-01): was OFF by default: each FastLoad/Normal switch lets the system pull the CPU back to its base under the CPU BOOST (user test t61 on LP3, the overlay held 1785 only with it off).
                     "deko3d renderer (2026-10-23, the user's request): while a draw waits for a shader compile (the "
                     "game stopped: a blocking compile, not a background one), the console in boost mode "
                     "(appletSetCpuBoostMode FastLoad: CPU 1785 MHz, the GPU at 76.8 MHz, which has nothing new to do "
@@ -1731,7 +1781,7 @@ void StatsGameFrame() {
                   "{} upscale, not exact): {} composites scaled up for the HUD, {} drawn at the display's resolution, "
                   "{} depth targets scaled up for 3D drawn after the composite, {} draws testing a smaller depth "
                   "target", heights, DisplayHeightDocked(),
-                  UpscaleFilter() ? "bicubic" : "bilinear", scaled, full, depth, kept);
+                  UpscaleFilter() == 3 ? "fsr1" : UpscaleFilter() == 2 ? "cas" : UpscaleFilter() ? "bicubic" : "bilinear", scaled, full, depth, kept);
   }
   if (PushConstantsOn()) {
     REXLOG_INFO("[renut] pushed constants (banjo_deko3d_push_constants): {} draws, {:.1f} KB of float constants and "
@@ -2096,13 +2146,20 @@ int Deko3DCompileCore() {
   }
   return BackgroundCore();
 }
-int Deko3DCompilePriority() { return REXCVAR_GET(banjo_deko3d_compile_priority); }
+int Deko3DCompilePriority() {  // lp2-nx t69: lp2_shader_compile_priority first
+  const int lp2 = REXCVAR_GET(lp2_shader_compile_priority);
+  return lp2 > 0 ? lp2 : REXCVAR_GET(banjo_deko3d_compile_priority);
+}
+bool Deko3DGameFastCompiles() { return REXCVAR_GET(lp2_shader_game_fast); }  // lp2-nx t69
 bool Deko3DCompileWaitBoostOn() { return REXCVAR_GET(banjo_deko3d_compile_wait_boost); }
 bool Deko3DFastFirstCompileOn() { return REXCVAR_GET(banjo_deko3d_fast_first_compile); }  // port 56
 bool Deko3DAsyncCacheReadsOn() { return REXCVAR_GET(banjo_deko3d_async_cache_reads); }
 int Deko3DBackgroundCompileShare() {
+  if (REXCVAR_GET(lp2_shader_game_fast)) return 100;  // lp2-nx t69: no rests
   return std::clamp<int32_t>(REXCVAR_GET(banjo_deko3d_background_compile_share), 1, 100);
 }
+int Deko3DHoldCompileThreads() { return std::clamp<int32_t>(REXCVAR_GET(lp2_shader_threads_hold), 1, 3); }  // lp2-nx t68
+int Deko3DGameCompileThreads() { return std::clamp<int32_t>(REXCVAR_GET(lp2_shader_threads_game), 1, 3); }  // lp2-nx t68
 
 
 // (CountDepthFloatSampled: inline in the header since 2026-11-20)
@@ -2121,7 +2178,20 @@ void CountSmaa() {
 int32_t RenderHeightHandheld() { return REXCVAR_GET(banjo_renut_render_height_handheld); }
 int32_t RenderHeightDocked() { return REXCVAR_GET(banjo_renut_render_height_docked); }
 int32_t DisplayHeightDocked() { return REXCVAR_GET(banjo_renut_display_height_docked); }
+// lp2-nx t57 (the xmow-nx standard): the listed heights; any other value is the mode's own (720 handheld, 1080 TV)
+static int32_t ListedHeight(int32_t want, std::initializer_list<int32_t> listed, int32_t own) {
+  for (int32_t h : listed)
+    if (h == want) return h;
+  return own;
+}
+int32_t OutputHeightHandheld() {
+  return ListedHeight(REXCVAR_GET(lp2_output_height_handheld), {1080, 720, 612, 540, 480, 360}, 720);
+}
+int32_t OutputHeightDocked() {
+  return ListedHeight(REXCVAR_GET(lp2_output_height_docked), {1440, 1080, 900, 720, 612, 540, 480, 360}, 1080);
+}
 int UpscaleFilter() { return REXCVAR_GET(banjo_renut_upscale_filter); }
+int UpscaleSharpness() { return REXCVAR_GET(banjo_renut_upscale_sharpness); }  // lp2-nx (2026-12-14)
 bool HostMipsOn() {
   static const bool on = REXCVAR_GET(banjo_renut_host_mips);
   return on;

@@ -40,6 +40,7 @@
 #include <atomic>
 #if defined(__SWITCH__)
 #include <poll.h>
+#include <thread>  // lp2-nx t57: the empty select's wait
 #endif
 #include <map>
 #include <memory>
@@ -235,6 +236,15 @@ u32 NetDll_XNetStartupEx_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params, 
 u32 NetDll_XNetGetSystemLinkPort_entry(u32 caller, mapped_u16 port) {
   (void)caller;
   if (port) *port = 3074;
+  return X_ERROR_SUCCESS;
+}
+
+// lp2-nx t54 (2026-12-13): a bare stub before (garbage r3). The System Link thread calls it right after
+// XNetGetSystemLinkPort (Xenia Netplay System Link run, 13/12) and, on the Switch, never reached its socket/bind
+// or XSessionCreate. Xenia Canary Netplay returns success.
+u32 NetDll_XNetGetBroadcastVersionStatus_entry(u32 caller, u32 reset) {
+  (void)caller;
+  (void)reset;
   return X_ERROR_SUCCESS;
 }
 
@@ -1290,7 +1300,13 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
   if (writefds) add(host_writefds, POLLOUT);
   if (exceptfds) add(host_exceptfds, POLLPRI);
   const int timeout_ms = timeout_in ? int(int64_t(timeout.tv_sec) * 1000 + timeout.tv_usec / 1000) : -1;
-  int ret = poll(pfds.data(), nfds_t(pfds.size()), timeout_ms);
+  // lp2-nx t57 (from di-nx: 3 empty sets answered at once looped ~190k calls/s, a whole core): no socket = the
+  // timeout waited, at most 100 ms
+  if (pfds.empty()) {
+    const int wait_ms = timeout_ms < 0 ? 100 : std::min(timeout_ms, 100);
+    if (wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+  }
+  int ret = pfds.empty() ? 0 : poll(pfds.data(), nfds_t(pfds.size()), timeout_ms);
   if (ret >= 0) {
     FD_ZERO(&native_readfds);
     FD_ZERO(&native_writefds);
@@ -1643,7 +1659,8 @@ REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
 REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
-REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
+REX_EXPORT(__imp__NetDll_XNetGetBroadcastVersionStatus,
+           rex::kernel::xam::NetDll_XNetGetBroadcastVersionStatus_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
 REX_EXPORT(__imp__NetDll_XNetGetSystemLinkPort, rex::kernel::xam::NetDll_XNetGetSystemLinkPort_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);

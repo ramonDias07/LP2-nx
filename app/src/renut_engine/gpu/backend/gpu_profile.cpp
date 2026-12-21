@@ -29,6 +29,7 @@
 #endif
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/banjo_renut_deko3d.h"
+#include "renut_engine/gpu/banjo_renut_tuning.h"  // lp2-nx (2026-12-16): the per-shader split re-read each frame
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/perf/frame_stats.h"
 
@@ -102,8 +103,9 @@ std::vector<uint64_t> g_frags;  // vivapinata-nx (2026-11-12): pixel shader invo
 std::vector<std::array<uint64_t, 8>> g_zcull;  // vivapinata-nx (2026-11-12): Zcull statistics words per kind
 bool CountersOn() {
 #if defined(PLUME_DEKO3D)
-  static const bool on = REXCVAR_GET(renut_gpu_profile_counters) && IsDeko3D();
-  return on;
+  // lp2-nx (2026-12-16): live (was read once at start-up): the menu's GPU PROFILE DETAIL turns it on with the
+  // per-shader split; the pools are made the first frame it is on.
+  return (REXCVAR_GET(renut_gpu_profile_counters) || REXCVAR_GET(banjo_renut_diag_gpu_shaders)) && IsDeko3D();
 #else
   return false;
 #endif
@@ -483,6 +485,9 @@ void BeginList(VideoState &s) {
     slot.list = 0;
     slot.diag_capture = false;
     slot.regular_profile = REXCVAR_GET(renut_gpu_profile) > 0.0 && s.device->getCapabilities().queryPools;
+    // lp2-nx (2026-12-16): banjo_renut_diag_gpu_shaders was latched once when the render thread started; re-read at
+    // each frame's first list (this thread, before its draws) so the menu's GPU PROFILE DETAIL works live.
+    banjo::renut_gpu::g_latched.diag_gpu_shaders = REXCVAR_GET(banjo_renut_diag_gpu_shaders);
     // banjo-nx (2026-10-19, GPU): with the per-shader breakdown (a timestamp at nearly every draw), one frame in
     // kShaderSample is timed; the report's averages are over the timed frames (draws are counted in them only).
     static uint32_t frames_seen = 0;
@@ -533,7 +538,9 @@ void BeginList(VideoState &s) {
     if (slot.active && !slot.pool) {
       slot.pool = s.device->createQueryPool(kMaxMarks);
       slot.active = slot.pool != nullptr;
-      if (slot.active && CountersOn()) {  // vivapinata-nx (2026-11-12, renut_gpu_profile_counters)
+    }
+    if (slot.active && !slot.frag_pool) {  // lp2-nx (2026-12-16): also when the counters are turned on later
+      if (CountersOn()) {  // vivapinata-nx (2026-11-12, renut_gpu_profile_counters)
         slot.frag_pool = s.device->createQueryPool(kMaxMarks);
         slot.zcull_pool = s.device->createQueryPool(kMaxMarks * 4);
         if (!slot.frag_pool || !slot.zcull_pool)

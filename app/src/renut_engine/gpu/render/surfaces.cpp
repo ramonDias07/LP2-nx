@@ -781,12 +781,17 @@ void LatchResolutionScaleLocked() {
     scale = (without_list || g_frames_without_composite < kMenuFrames) ? render_scale : display_scale;
 #if defined(PLUME_DEKO3D)
     // The swapchain at the display's size (from sa2-nx 1.0.3.1): the present scales the frame to it.
+    // lp2-nx (2026-12-14, from lp3-nx): handheld OUTPUT RESOLUTION 540 = a 960x540 swapchain (lp2_output_height_handheld)
+    // lp2-nx t57 (the xmow-nx standard): docked too, lp2_output_height_docked (the HUD stays at the display's size)
+    (void)display;
+    const int32_t output = docked ? banjo::renut_gpu::OutputHeightDocked() : banjo::renut_gpu::OutputHeightHandheld();
     static int32_t last_display = 0;
-    if (last_display != display) {
-      last_display = display;
-      plume::Deko3DSetSwapChainSize(display == 1080 ? 1920u : 1280u, display == 1080 ? 1080u : 720u);
-      RGPU_INFO("[renut] {} mode: the swapchain at {}", docked ? "docked" : "handheld",
-                display == 1080 ? "1920x1080" : "1280x720");
+    if (last_display != output) {
+      last_display = output;
+      const uint32_t out_h = uint32_t(output);
+      const uint32_t out_w = (out_h * 16u / 9u + 1u) & ~1u;  // 480 -> 854 (xmow-nx's QueryDisplayResolution)
+      plume::Deko3DSetSwapChainSize(out_w, out_h);
+      RGPU_INFO("[renut] {} mode: the swapchain at {}x{}", docked ? "docked" : "handheld", out_w, out_h);
     }
 #endif
   }

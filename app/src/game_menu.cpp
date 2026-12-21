@@ -38,6 +38,7 @@
 
 // libnx's shared font service (switch.h is not included: its types clash with the SDK's). pl.h's PlFontData.
 extern "C" {
+void RexSwitchPerfSetStacks(bool on);  // lp2-nx t61 (sdk/src/ui/switch_perf.cpp)
 struct BlurPlFontData {
   uint32_t type, offset, size;
   void* address;
@@ -571,19 +572,45 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   add(T_FRAMERATE, "frame_cap", false, {Q("30 fps", "30"), Q("60 fps", "60"), Q(kOff, "Off")}, 0,  // lp2-nx (t50): OFF
       Tr(H_FRAMERATE));
   add(T_HANDHELD, "banjo_renut_render_height_handheld", false,
-      {C("960x540", "540", "540"), C("1024x576", "576", "576"), C("1088x612", "612", "612"),
-       C("1152x648", "648", "648"), C("1216x684", "684", "684"), C("1280x720", "720", "720")},
-      5, Tr(H_HANDHELD));
+      // lp2-nx t57 (the xmow-nx standard 14/12): its list; 480 is 477 here (the internal height is a multiple of 9)
+      {C("1280x720", "720", "720"), C("1088x612", "612", "612"), C("960x540", "540", "540"),
+       C("848x477", "477", "477"), C("640x360", "360", "360")},
+      0, Tr(H_HANDHELD));
+  // lp2-nx (2026-12-14, from lp3-nx 13/12): handheld OUTPUT RESOLUTION, a 960x540 swapchain at 540 (surfaces.cpp)
+  // lp2-nx t57 (the xmow-nx standard): 1080 above the screen's own, refused (720) without the memory (plume resize)
+  add(T_OUTPUT_HANDHELD, "lp2_output_height_handheld", false,
+      {C("1920x1080", "1080", "1080"), C("1280x720", "720", "720"), C("1088x612", "612", "612"),
+       C("960x540", "540", "540"), C("854x480", "480", "480"), C("640x360", "360", "360")},
+      1, Tr(H_OUTPUT_HANDHELD));
   // rr6-nx (2026-11-22, the user: "a separate toggle for handheld and docked dynamic resolution"): each mode's switch
   // under its fixed resolution; the help says its range (banjo_renut_dynamic_*_low / _high, as set).
   const auto lines = [](const char *key) { return std::atoi(rex::cvar::GetFlagByName(key).c_str()); };
   add(T_DYN_HANDHELD, "banjo_renut_dynamic_resolution_handheld", false, on_off(), 1,
       TrDD(H_DYN_HANDHELD, lines("banjo_renut_dynamic_handheld_low"), lines("banjo_renut_dynamic_handheld_high")));
   add(T_DOCKED, "banjo_renut_render_height_docked", false,
-      {C("1280x720", "720", "720"), C("1408x792", "792", "792"), C("1536x864", "864", "864"),
-       C("1600x900", "900", "900"), C("1664x936", "936", "936"), C("1728x972", "972", "972"),
-       C("1792x1008", "1008", "1008"), C("1920x1080", "1080", "1080")},
-      5, Tr(H_DOCKED));
+      // lp2-nx t57 (the xmow-nx standard 14/12): its list (480 is 477, a multiple of 9)
+      {C("1920x1080", "1080", "1080"), C("1600x900", "900", "900"), C("1280x720", "720", "720"),
+       C("1088x612", "612", "612"), C("960x540", "540", "540"), C("848x477", "477", "477"),
+       C("640x360", "360", "360")},
+      0, Tr(H_DOCKED));
+  // lp2-nx t55 (menu standard 13/12: OUTPUT RESOLUTION under the internal one): this renderer has two display sizes
+  // when docked (render_scale codes 0 and 2: 720 and 1080, surfaces.cpp); handheld is the 720 screen's own. At the next
+  // start: the HUD's surfaces are made at the display's scale.
+  // lp2-nx t57 (the xmow-nx standard): lp2_output_height_docked, the swapchain at once (surfaces.cpp); the HUD keeps
+  // banjo_renut_display_height_docked's size. 1440 refused (1080) without the memory (plume resize).
+  add(T_OUTPUT_DOCKED, "lp2_output_height_docked", false,
+      {C("2560x1440", "1440", "1440"), C("1920x1080", "1080", "1080"), C("1600x900", "900", "900"),
+       C("1280x720", "720", "720"), C("1088x612", "612", "612"), C("960x540", "540", "540"),
+       C("854x480", "480", "480"), C("640x360", "360", "360")},
+      1, Tr(H_OUTPUT_DOCKED));
+  // lp2-nx (2026-12-14, menu standard: UPSCALER under OUTPUT): banjo_renut_upscale_filter, read every frame (ui_scale.cpp)
+  add(T_UPSCALER, "banjo_renut_upscale_filter", false,
+      {C("Off", "4", "4"), C("Bilinear", "0", "0"), C("Bicubic", "1", "1"), C("CAS", "2", "2"), C("FSR1", "3", "3")}, 1,
+      Tr(H_UPSCALER));  // lp2-nx t57: OFF (4, nearest) first, as xmow-nx
+  // lp2-nx (2026-12-14): CAS's sharpness (banjo_renut_upscale_sharpness, read every frame)
+  add(T_UPSCALE_SHARP, "banjo_renut_upscale_sharpness", false,
+      {C("0%", "0", "0"), C("25%", "25", "25"), C("50%", "50", "50"), C("75%", "75", "75"), C("100%", "100", "100")}, 0,
+      Tr(H_UPSCALE_SHARP));
   add(T_DYN_DOCKED, "banjo_renut_dynamic_resolution_docked", false, on_off(), 0,
       TrDD(H_DYN_DOCKED, lines("banjo_renut_dynamic_docked_low"), lines("banjo_renut_dynamic_docked_high")));
   // lp2-nx (2026-12-10, t88, the user): ONE rumble row (OFF, 25 to 100 %) instead of on/off: input_rumble_strength (sdk
@@ -593,6 +620,19 @@ std::vector<Setting> MakeSettings(const std::string& file) {
       {C(kOff, "0", "0"), C("25%", "25", "25"), C("50%", "50", "50"), C("75%", "75", "75"), C("100%", "100", "100")}, 0,  // OFF: the user's setting = the default
       Tr(H_RUMBLE));
   add(T_SMAA, "banjo_renut_smaa", false, on_off(), 0, Tr(H_SMAA));
+  // lp2-nx t66 (2026-12-17, the user: "a heavy motion blur, take it out or reduce it, an option in the menu"):
+  // lp2_motion_blur over the game's uMotionBlurFilter (src/cpu/lp2_motion_blur.cpp), read every frame.
+  if (rex::cvar::GetFlagInfo("lp2_motion_blur")) {
+    Setting x;
+    x.label = "MOTION BLUR";
+    x.key = "lp2_motion_blur";
+    x.restart = false;
+    x.choices = {C(kOff, "0", "0"), C("HALF", "1", "1"), C("GAME", "2", "2")};
+    x.default_choice = 0;  // OFF
+    x.help = "THE GAME'S MOTION BLUR. OFF = NO BLUR. HALF = HALF AS STRONG. GAME = AS THE "
+             "ORIGINAL. APPLIES LIVE.";
+    s.push_back(std::move(x));
+  }
   // katamari-nx (2026-11-24, the user: "Make sure 4xmsaa is on by default"): Katamari's default is 4x (its toml and
   // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118).
 #if defined(KATAMARI_BUILTIN_CONFIG)
@@ -730,14 +770,69 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     x.key = "banjo_deko3d_compile_wait_boost";
     x.restart = false;
     x.choices = on_off();  // 0 ON, 1 OFF
-    x.default_choice = 1;  // OFF (2026-12-01: it pulled the CPU BOOST down to the base clock)
-    x.help = "WHILE THE GAME STOPS FOR A NEW SHADER (SHORT HITCHES) THE SYSTEM'S FAST LOAD MODE PUTS THE CPU AT 1785 MHZ AND "
-             "THE GPU AT 76.8 MHZ, ONLY UNTIL THE SHADER IS READY: SHORTER HITCHES. OFF = THE CLOCKS STAY AS THEY ARE. APPLIES "
-             "LIVE.";
+    x.default_choice = 0;  // ON (lp2-nx t69: whole holds, the CPU BOOST no longer fights it; 2026-12-01 to t68: OFF)
+    x.help = "WHILE THE GAME STOPS FOR NEW SHADERS (THE SHADER SCREEN AND SHORT HITCHES) THE SYSTEM'S FAST LOAD MODE PUTS THE "
+             "CPU AT 1785 MHZ AND THE GPU AT 76.8 MHZ, ONLY UNTIL THE SHADERS ARE READY. CPU BOOST WAITS MEANWHILE. OFF = THE "
+             "CLOCKS STAY AS THEY ARE. APPLIES LIVE.";
     s.push_back(std::move(x));
   }
   if (g_game_rows)  // banjo-nx (2026-11-19): the game's own rows (game_menu.h)
     g_game_rows(s, g_lang, file);
+  // lp2-nx t58 (2026-12-14): the dead Akrid test (English only, diagnostic; not kept in the file).
+  if (rex::cvar::GetFlagInfo("lp2_diag_akrid_burn")) {
+    Setting x;
+    x.label = "AKRID BURN TEST";
+    x.key = "lp2_diag_akrid_burn";
+    x.choices = {C(kOff, "0", "0"), C("ALL BURNT", "1", "1"), C("NONE BURNT", "2", "2"),
+                 C("BURNT NO TEXTURE", "3", "3"), C("BURNT NO GLOW", "4", "4")};
+    x.default_choice = 2;
+    x.always_in_file = false;
+    x.help = "DIAGNOSTIC FOR THE WHITE DEAD AKRID. ALL BURNT: THE BURN EFFECT ON EVERY PIXEL OF ITS SHADER. NONE BURNT: "
+             "ON NO PIXEL. BURNT NO TEXTURE / NO GLOW: ALL BURNT WITHOUT ONE OF ITS TWO PARTS. LOOK AT A DEAD AKRID WITH "
+             "EACH, THEN SET IT BACK TO OFF. LIVE.";
+    s.push_back(std::move(x));
+  }
+  // lp2-nx t60 (2026-12-15): the CPU profile (stack sampling) live, for the localized copies; not kept in the file.
+  if (rex::cvar::GetFlagInfo("switch_profile_stacks")) {
+    Setting x;
+    x.label = "CPU PROFILE";
+    x.key = "switch_profile_stacks";
+    x.restart = false;
+    x.choices = on_off();  // 0 ON, 1 OFF
+    x.default_choice = 1;
+    x.always_in_file = false;
+    x.help = "DIAGNOSTIC: RECORDS WHERE THE CPU SPENDS ITS TIME (A LITTLE SLOWER WHILE ON). TURN IT ON IN A HEAVY PART, "
+             "PLAY 3-5 MINUTES, THEN SET IT BACK TO OFF. LIVE.";
+    s.push_back(std::move(x));
+  }
+  // lp2-nx (2026-12-16): Renut's GPU profile live (renut_gpu_profile is read at every frame): where the GPU's time goes,
+  // a report in the log every 10 s; not kept in the file.
+  if (rex::cvar::GetFlagInfo("renut_gpu_profile")) {
+    Setting x;
+    x.label = "GPU PROFILE";
+    x.key = "renut_gpu_profile";
+    x.restart = false;
+    x.choices = {C(kOn, "10", "10"), C(kOff, "0", "0")};
+    x.default_choice = 1;
+    x.always_in_file = false;
+    x.help = "DIAGNOSTIC: RECORDS WHERE THE GPU SPENDS ITS TIME (A LITTLE SLOWER WHILE ON). TURN IT ON IN A HEAVY PART, "
+             "PLAY 2-3 MINUTES, THEN SET IT BACK TO OFF. LIVE.";
+    s.push_back(std::move(x));
+  }
+  // lp2-nx (2026-12-16): with GPU PROFILE, the split by pixel shader and the pixels each part shaded (gpu_profile.cpp
+  // re-reads it each frame); not kept in the file.
+  if (rex::cvar::GetFlagInfo("banjo_renut_diag_gpu_shaders")) {
+    Setting x;
+    x.label = "GPU PROFILE DETAIL";
+    x.key = "banjo_renut_diag_gpu_shaders";
+    x.restart = false;
+    x.choices = on_off();  // 0 ON, 1 OFF
+    x.default_choice = 1;
+    x.always_in_file = false;
+    x.help = "DIAGNOSTIC, WITH GPU PROFILE ON: SPLITS THE GPU TIME BY SHADER AND COUNTS THE PIXELS DRAWN (SLOWER WHILE ON). "
+             "TURN BOTH ON IN A HEAVY PART, PLAY 2-3 MINUTES, THEN SET BOTH BACK TO OFF. LIVE.";
+    s.push_back(std::move(x));
+  }
   // lp2-nx (2026-12-06, as LP3): the restore rows, last (English only, as the clock rows).
   for (int factory = 0; factory < 2; ++factory) {
     Setting x;
@@ -823,6 +918,9 @@ std::string CurrentRaw(const Setting& s) {
   // lp2-nx (2026-12-10, t88): input_rumble = false (an old config) reads as OFF of the strength row.
   if (s.key == "input_rumble_strength" && rex::cvar::GetFlagByName("input_rumble") == "false")
     return "0";
+  // lp2-nx (2026-12-16): a double ("10.000000" or so): ON when above zero.
+  if (s.key == "renut_gpu_profile")
+    return std::atof(rex::cvar::GetFlagByName(s.key).c_str()) > 0.0 ? "10" : "0";
   return rex::cvar::GetFlagByName(s.key);
 }
 
@@ -1218,6 +1316,10 @@ void GameMenuDialog::Apply(Setting& s) {
     rex::cvar::SetFlagByName("input_rumble", "true");
   if (!rex::cvar::SetFlagByName(s.key, c.raw))
     REXLOG_WARN("game menu: {} = {} not taken", s.key, c.raw);
+#if REX_PLATFORM_SWITCH
+  if (s.key == "switch_profile_stacks")  // lp2-nx t61: the sampler reads this flag, not the cvar (no registry lock)
+    RexSwitchPerfSetStacks(c.raw == "true");
+#endif
 #if REX_PLATFORM_SWITCH
   if (s.key.rfind("input_p", 0) == 0)
     rex::input::nx::RebuildButtonMaps();

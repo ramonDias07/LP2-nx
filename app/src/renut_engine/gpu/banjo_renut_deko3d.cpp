@@ -820,7 +820,11 @@ void InstallShaderCache() {
   options.placeCompileThread = Deko3DCompileThreadPlacer();  // sasrt-nx (2026-11-22): sasrt_compile_threads_core -1
   options.compilePriority = Deko3DCompilePriority();
   options.backgroundCompileShare = Deko3DBackgroundCompileShare();  // 2026-10-23
+  options.holdCompileThreads = Deko3DHoldCompileThreads();  // lp2-nx t68 (lp2_shader_threads_hold)
+  options.gameCompileThreads = Deko3DGameCompileThreads();  // lp2-nx t68 (lp2_shader_threads_game)
   options.compileWaitBoost = Deko3DCompileWaitBoostOn();  // 2026-10-23
+  options.compileWaitBoostLive = &Deko3DCompileWaitBoostOn;  // lp2-nx t69: the menu's LOAD BOOST row, read live
+  options.helpersTakeBackground = Deko3DGameFastCompiles();  // lp2-nx t69
   options.fastFirstCompile = Deko3DFastFirstCompileOn();  // port 56 (mk9-nx)
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
   options.vtxSlotBound = REXCVAR_GET(asura_deko3d_vtx_slot_bound);  // asura-nx

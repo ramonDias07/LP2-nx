@@ -20,6 +20,10 @@ enum MenuText : int {
   A_UNLOCKED_OF, A_UNLOCKED, A_NONE, A_NOT_LOADED,
   // rr6-nx (2026-11-22): each mode's dynamic resolution switch (T_HANDHELD / T_DOCKED are the fixed resolutions now)
   T_DYN_HANDHELD, T_DYN_DOCKED, H_DYN_HANDHELD, H_DYN_DOCKED,
+  // lp2-nx t55 (menu standard: OUTPUT RESOLUTION under the internal one): the docked display's size
+  T_OUTPUT_DOCKED, H_OUTPUT_DOCKED,
+  // lp2-nx (2026-12-14, menu standard: OUTPUT for handheld too, from lp3-nx; UPSCALER = banjo_renut_upscale_filter)
+  T_OUTPUT_HANDHELD, H_OUTPUT_HANDHELD, T_UPSCALER, H_UPSCALER, T_UPSCALE_SHARP, H_UPSCALE_SHARP,
   kMenuTextCount
 };
 
@@ -81,6 +85,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "handheld resolution.",
         "On: the 3D image on the TV goes between %d and %d lines, lower while the GPU is busy. Off: the fixed docked "
         "resolution.",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // French
         "Paramètres", "Succès", "Commandes J%d",
@@ -129,6 +141,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Désactivé : la résolution portable fixe.",
         "Activé : l'image 3D sur la TV varie entre %d et %d lignes, plus bas quand le GPU est chargé. Désactivé : la "
         "résolution TV fixe.",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // German
         "Einstellungen", "Erfolge", "Steuerung S%d",
@@ -178,6 +198,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Aus: die feste Handheld-Auflösung.",
         "An: das 3D-Bild am Fernseher zwischen %d und %d Zeilen, niedriger, solange die GPU ausgelastet ist. Aus: die "
         "feste TV-Auflösung.",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Italian
         "Impostazioni", "Obiettivi", "Comandi G%d",
@@ -227,6 +255,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "risoluzione portatile fissa.",
         "Sì: l'immagine 3D sulla TV va da %d a %d linee, più bassa quando la GPU è impegnata. No: la risoluzione TV "
         "fissa.",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Spanish
         "Ajustes", "Logros", "Controles J%d",
@@ -275,6 +311,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "resolución portátil fija.",
         "Sí: la imagen 3D en la TV va de %d a %d líneas, más baja mientras la GPU está ocupada. No: la resolución TV "
         "fija.",
+        "Resolución de salida en TV",
+        "Tamaño de la imagen enviada a la TV, al instante. 2560x1440 necesita memoria libre (si no, 1920x1080). Los tamaños menores son más ligeros; la consola los escala.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Polish
         "Ustawienia", "Osiągnięcia", "Sterowanie G%d",
@@ -322,6 +366,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "rozdzielczość przenośna.",
         "Wł.: obraz 3D na telewizorze od %d do %d linii, niższy, gdy GPU jest obciążone. Wył.: stała rozdzielczość "
         "TV.",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Russian
         "Настройки", "Достижения", "Управление И%d",
@@ -369,6 +421,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "разрешение (портативный).",
         "Вкл.: 3D-изображение на телевизоре от %d до %d строк, ниже, пока GPU загружен. Выкл.: фиксированное "
         "разрешение (ТВ).",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Portuguese
         "Configurações", "Conquistas", "Controles J%d",
@@ -417,6 +477,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Sim: a imagem 3D no modo portátil vai de %d a %d linhas, menor enquanto a GPU está ocupada. Não: a resolução "
         "portátil fixa.",
         "Sim: a imagem 3D na TV vai de %d a %d linhas, menor enquanto a GPU está ocupada. Não: a resolução TV fixa.",
+        "Resolução de saída na TV",
+        "Tamanho da imagem enviada à TV, na hora. 2560x1440 precisa de memória livre (senão, 1920x1080). Tamanhos menores são mais leves; o console amplia.",
+        "Resolução de saída no portátil",
+        "O tamanho da imagem enviada à tela do portátil, na hora. 1920x1080 precisa de memória livre (senão, 1280x720). Tamanhos menores são mais leves; a imagem 3D mantém a resolução interna.",
+        "Ampliador",
+        "Como a imagem 3D é ampliada até a resolução de saída. Off: sem filtro (pixels quadrados). Bilinear: o mais leve com suavização. Bicúbico: mais nítido. CAS: com nitidez (ver Nitidez). FSR1: ampliador da AMD que segue as bordas, o que mais usa a GPU.",
+        "Nitidez do ampliador",
+        "Quanto o CAS aumenta a nitidez (só com o ampliador CAS). Mais alto: bordas mais nítidas, mais granulado.",
     },
     {  // Japanese
         "設定", "実績", "P%d 操作",
@@ -457,6 +525,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "TVモード動的解像度",
         "オン：携帯モードの3D画像は%dから%dラインの間で変わり、GPUが忙しいときは低くなります。オフ：携帯モード固定解像度。",
         "オン：TVの3D画像は%dから%dラインの間で変わり、GPUが忙しいときは低くなります。オフ：TVモード固定解像度。",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Korean
         "설정", "도전 과제", "P%d 조작",
@@ -497,6 +573,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "TV 모드 동적 해상도",
         "켬: 휴대 모드의 3D 화면이 %d~%d 라인 사이에서 바뀌며, GPU가 바쁠 때 낮아집니다. 끔: 휴대 모드 고정 해상도.",
         "켬: TV의 3D 화면이 %d~%d 라인 사이에서 바뀌며, GPU가 바쁠 때 낮아집니다. 끔: TV 모드 고정 해상도.",
+        "Docked output resolution",
+        "Size of the picture sent to the TV, changed at once. 2560x1440 needs free memory (otherwise 1920x1080). Lower sizes are lighter; the console scales them to the TV.",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Chinese (Simplified)
         "设置", "成就", "P%d 操作",
@@ -534,6 +618,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "电视模式动态分辨率",
         "开：掌机模式下 3D 画面在 %d 到 %d 行之间变化，GPU 繁忙时降低。关：掌机模式固定分辨率。",
         "开：电视上 3D 画面在 %d 到 %d 行之间变化，GPU 繁忙时降低。关：电视模式固定分辨率。",
+        "底座输出分辨率",
+        "发送到电视的画面大小，立即生效。2560x1440 需要空闲内存（否则为 1920x1080）。较小的尺寸更轻；由主机放大。",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
     {  // Chinese (Traditional)
         "設定", "成就", "P%d 操作",
@@ -571,6 +663,14 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "電視模式動態解析度",
         "開：掌上模式下 3D 畫面在 %d 到 %d 行之間變化，GPU 繁忙時降低。關：掌上模式固定解析度。",
         "開：電視上 3D 畫面在 %d 到 %d 行之間變化，GPU 繁忙時降低。關：電視模式固定解析度。",
+        "底座輸出解析度",
+        "傳送到電視的畫面大小，立即生效。2560x1440 需要空閒記憶體（否則為 1920x1080）。較小的尺寸更輕；由主機放大。",
+        "Handheld output resolution",
+        "The size of the image sent to the handheld screen, changed at once. 1920x1080 needs free memory (otherwise 1280x720). Lower sizes are lighter; the 3D image keeps the internal resolution.",
+        "Upscaler",
+        "How the 3D image is enlarged to the output size. Off: no filtering (blocky pixels). Bilinear: the lightest smooth one. Bicubic: sharper. CAS: sharpened (see Sharpness). FSR1: AMD's edge-aware upscaler, the most GPU work.",
+        "Upscaler sharpness",
+        "How much CAS sharpens the image (only with Upscaler CAS). Higher: crisper edges, more visible grain.",
     },
 };
 

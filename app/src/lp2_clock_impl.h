@@ -99,6 +99,10 @@ REXCVAR_DEFINE_INT32(lp2_gpu_boost_mhz, 614, "LP2/Clock",
                      "and when the game closes. Nothing happens when the GPU already runs at or above the ceiling. If sys-clk or HorizonOC also "
                      "sets the GPU the port pauses that part. Live");
 
+namespace plume {
+bool Deko3DCompileBoostActive();  // lp2-nx t69 (plume_deko3d.h): LOAD BOOST's FastLoad is on
+}
+
 namespace lp2::clock {
 namespace {
 
@@ -144,6 +148,10 @@ constexpr int64_t kNoNeedNs = 3000000000LL;       // and ends after 3 s without 
 constexpr int64_t kSummaryNs = 60000000000LL;     // counters line every 60 s
 std::atomic<float> g_avg_ms{0.0f};
 std::atomic<int64_t> g_need_since{0};  // ns since when the average is above the limit, 0 = no need
+// lp2-nx t55 (menu standard 13/12, copied from lp3-nx t92): a real drop below ~24 fps for 1 s starts the CPU and GPU
+// boost even when no load reaches its threshold, and a boost never ends while the frame rate stays below ~24 fps.
+constexpr float kLowMs = 1000.0f / 24.0f;
+std::atomic<int64_t> g_low_since{0};   // ns since when the average is above kLowMs, 0 = not low
 std::atomic<bool> g_released{false};   // Release .. Resume: the focus is away, the worker sets nothing
 std::atomic<bool> g_active_pub{false};
 
@@ -471,7 +479,8 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       if (g.acc.t < kStartWinNs) return;
       avg = g.acc.Avg();
       g.acc.Reset();
-      if (avg < kCpuLoadPct) return;
+      const int64_t low = g_low_since.load(std::memory_order_relaxed);
+      if (avg < kCpuLoadPct && (low == 0 || now - low < kStartWinNs)) return;
     } else {
       const int64_t since = g_need_since.load(std::memory_order_relaxed);
       if (since == 0 || now - since < kNeedNs) return;
@@ -503,7 +512,7 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
         g.acc.Reset();
         const double base_mhz = double(g.orig_hz) / 1e6;
         eq = base_mhz > 0.0 ? avg * double(want) / base_mhz : 0.0;
-        end = eq < kCpuLoadPct;
+        end = eq < kCpuLoadPct && g_low_since.load(std::memory_order_relaxed) == 0;
       }
     } else {
       if (g_need_since.load(std::memory_order_relaxed) != 0) g.last_need_ns = now;
@@ -609,7 +618,8 @@ void TickGpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       if (gg.acc.t < kStartWinNs) return;
       avg = gg.acc.Avg();
       gg.acc.Reset();
-      if (avg < kLoadPct) return;
+      const int64_t low = g_low_since.load(std::memory_order_relaxed);
+      if (avg < kLoadPct && (low == 0 || now - low < kStartWinNs)) return;
     } else {
       const int64_t since = g_need_since.load(std::memory_order_relaxed);
       if (since == 0 || now - since < kNeedNs) return;
@@ -659,7 +669,7 @@ void TickGpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       gg.acc.Reset();
       const double base_mhz = double(gg.base_hz) / 1e6;
       eq = base_mhz > 0.0 ? avg * double(want) / base_mhz : 0.0;
-      end = eq < kLoadPct;
+      end = eq < kLoadPct && g_low_since.load(std::memory_order_relaxed) == 0;
     }
   } else {
     if (g_need_since.load(std::memory_order_relaxed) != 0) gg.last_need_ns = now;
@@ -742,8 +752,13 @@ void Tick() {
   if (gg.boost) gg.boost_acc_ns += dt_ns;
 
   Reads reads;
-  TickCpu(want, now, cpu_dt, gap, reads, cpu_load);
-  TickGpu(want_gpu, now, dt_ns, gap, reads, gpu_load);
+  // lp2-nx (t69, test 75, the user: LOAD BOOST used to confuse the automatic boosts): while the shader compile boost
+  // (FastLoad: CPU 1785, GPU 76.8) is on, the clocks are the system's; nothing is read as moved or set again. When it
+  // ends the system's base comes back and the next tick sets the boost again (a "reset to the base rate").
+  if (!plume::Deko3DCompileBoostActive()) {
+    TickCpu(want, now, cpu_dt, gap, reads, cpu_load);
+    TickGpu(want_gpu, now, dt_ns, gap, reads, gpu_load);
+  }
 
   // 60 s counters of both boosts.
   if (want == 0 && want_gpu == 0) {
@@ -911,6 +926,7 @@ void ProbeWorker() {
 void Frame(float ms_frame) {
   if (REXCVAR_GET(lp2_cpu_boost_mhz) <= 0 && REXCVAR_GET(lp2_gpu_boost_mhz) <= 0) {
     if (g_need_since.load(std::memory_order_relaxed) != 0) g_need_since.store(0, std::memory_order_relaxed);
+    if (g_low_since.load(std::memory_order_relaxed) != 0) g_low_since.store(0, std::memory_order_relaxed);
     g_avg_ms.store(0.0f, std::memory_order_relaxed);
     return;
   }
@@ -923,6 +939,11 @@ void Frame(float ms_frame) {
     if (g_need_since.load(std::memory_order_relaxed) == 0) g_need_since.store(NowNs(), std::memory_order_relaxed);
   } else if (g_need_since.load(std::memory_order_relaxed) != 0) {
     g_need_since.store(0, std::memory_order_relaxed);
+  }
+  if (avg > kLowMs) {
+    if (g_low_since.load(std::memory_order_relaxed) == 0) g_low_since.store(NowNs(), std::memory_order_relaxed);
+  } else if (g_low_since.load(std::memory_order_relaxed) != 0) {
+    g_low_since.store(0, std::memory_order_relaxed);
   }
 }
 

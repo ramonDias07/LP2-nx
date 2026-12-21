@@ -382,7 +382,7 @@ def generic_of(tail, ps, reserved, no_clip, sw7, kept7=None):
     return g
 
 
-def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
+def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS, primary_only=False):  # primary_only: lp2-nx t55 (di-nx), each record's own pipeline only
     """blend_skip_on: keep the keys' blend skip (constant 900); off (Renut's renderer since package 30,
     banjo_renut_blend_skip) the pipelines are built without it, whatever the list recorded. alpha_guess: the
     alpha functions (903 values) also made for a pipeline with a pixel shader whose record has none."""
@@ -484,6 +484,8 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
                     spec[1000 + w * 32 + b] = values[w] >> b & 1
         hashes = (f'{vs:016X}', f'{ps:016X}')
         out.append((hashes, spec))
+        if primary_only:
+            continue
         if no_clip:
             # sasrt-nx (2026-11-08): the same pipeline with sasrt_gpu_clip_spec off (its A/B's off half, the round-off
             # configs): the vertex shader keeps its clip distance
@@ -600,6 +602,11 @@ def main():
                          "configuration's A/B ones as for the pipelines)")
     ap.add_argument('--variants', action='append', default=[])
     ap.add_argument('--list', action='append', default=[], help="a Renut pipeline list (renut_pipeline_list)")
+    # lp2-nx t55 (13/12, from di-nx): predicted pipelines (tools/deko3d_variant_predict.py), the shipped variant only
+    ap.add_argument('--predicted', action='append', default=[],
+                    help='predicted pipelines (tools/deko3d_variant_predict.py), compiled like the lists own')
+    ap.add_argument('--predicted-min-score', type=float, default=0.0,
+                    help='only the predicted pipelines scored at least this (the size against the coverage)')
     ap.add_argument('--glsl', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'glsl_opt'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'deko3d_shaders.bin'))
     ap.add_argument('--merge', default=None, help='an existing cache whose entries are kept')
@@ -683,6 +690,22 @@ def main():
         pipelines += [(h, {**sp, 977: 1}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 977 not in sp]
     if a.round_ab:  # vivapinata-nx (2026-11-12): each pixel shader's variant also with 975 = 0 (A/B 150's off half)
         pipelines += [(h, {**sp, 975: 0}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 975 not in sp]
+    predicted_at = set()  # lp2-nx t55 (di-nx): the --predicted pipelines' places: the shipped configuration's variant only
+    for path in a.predicted:
+        n = 0
+        for line in open(path, encoding='utf-8'):
+            parts = line.split()
+            if len(parts) < 4 or parts[0] != 'vs' or parts[2] != 'ps':
+                continue
+            pairs = [q.partition('=') for q in parts[4:]]
+            score = next((float(v) for k, _, v in pairs if k == 'score'), 1.0)
+            if score < a.predicted_min_score:
+                continue
+            spec = {int(k): int(v) & 0xFFFFFFFF for k, _, v in pairs if k != 'score'}
+            predicted_at.add(len(pipelines))
+            pipelines.append(((parts[1], parts[3]), spec))
+            n += 1
+        print(f'deko3d_variant_cache: {n} predicted pipelines from {path}')
     for path in a.variants:
         for line in open(path, encoding='utf-8', errors='replace'):
             parts = line.split()
@@ -720,7 +743,7 @@ def main():
     seen = set()  # (shader, defines) already hashed
     missing = 0
     lines = len(pipelines)
-    for (vs_hash, ps_hash), spec in pipelines:
+    for at, ((vs_hash, ps_hash), spec) in enumerate(pipelines):
         vs_shader = glsl_of('vs', vs_hash)
         no_ps = ps_hash == '0000000000000000'
         ps_shader = None if no_ps else glsl_of('ps', ps_hash)
@@ -734,6 +757,8 @@ def main():
             sspec = stage_spec(prefix, spec, vs_shader[0] if vs_shader else None,
                                ps_shader[0] if ps_shader else None, not no_ps)
             sspecs = list(round_vs_specs(prefix, config_specs(prefix, shader[1], sspec)))
+            if at in predicted_at:
+                sspecs = sspecs[:1]  # lp2-nx t55 (di-nx): config_specs' first, the shipped configuration's
             if a.generic:
                 # port 253 (rr6-nx, 2026-11-22, its synced build's console run cache1): with --generic, each pipeline's
                 # own generic variant too: its constants without the ones plume drops for it (genericDrops), what the

@@ -152,6 +152,15 @@ REXCVAR_DEFINE_STRING(lp2_renut_diag_skip_ps, "", "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // lp2-nx (from lp3-nx's renut_diag_const_ps): in the draw log's frames only, the constants and the slots' fetch words
 // of the listed pixel shaders as the host takes them. Empty by default (LP3's default list was its DOF shaders).
+// lp2-nx t58 (2026-12-14, the white dead Akrid): ps 2202BBEA097D0546 = the burn sphere (fade = saturate((c9.w -
+// |worldpos - c9.xyz|) / c12.x), burnt = 0.15 diffuse + 0.85 (slot2 + c11)). 1 = c9.w huge (every pixel burnt), 2 = c9.w
+// very negative (no pixel burnt), for that shader's draws only, live: brown at 1 = the burnt path works and the
+// Switch's fade is ~0 (the distance); white at 1 = the burnt path itself.
+REXCVAR_DEFINE_INT32(lp2_diag_akrid_burn, 2, "Banjo/Renut",
+                     "Diagnostic (menu AKRID BURN TEST): 0 off; 1 the burn sphere shader (ps 2202BBEA097D0546) sees "
+                     "every pixel inside its sphere (all burnt); 2 none inside (no burn); 3 all burnt without the burnt "
+                     "texture term (c13.y 0); 4 all burnt without the glow colour (c11 0). Logs the game's c9-c13. Live.")
+    .range(0, 4);
 REXCVAR_DEFINE_STRING(lp2_renut_diag_const_ps, "", "Banjo/Renut",
                       "Diagnostic: in the draw log's frames (lp2_renut_diag_drawlog_on_capture, "
                       "banjo_renut_diag_draw_log_s), the draws of these pixel shaders (hex hashes, comma-separated) "
@@ -3635,6 +3644,12 @@ struct FloatConstants {
   }
 };
 
+// lp2-nx t58 (2026-12-14): lp2_diag_akrid_burn (see its definition). For the burn sphere's draws, a copy of the draw's
+// pixel constants with c9.w replaced, untracked (no replay, no dirty mask), so the push/upload compares it whole; the
+// copy is what the bound state then holds, and the next draw's tracked compare would trust it: the bound trackers'
+// replay is cleared after the swap so that draw compares whole too. Anything else: the constants as they are.
+static const FloatConstants *Lp2AkridBurnConstants(const FloatConstants &constants, uint64_t ps_hash);
+
 FloatConstants DrawFloatConstants(const u8 *state, const ReplayConstants *replay, bool pixel) {
   FloatConstants c;
   c.state = state;
@@ -3648,6 +3663,57 @@ FloatConstants DrawFloatConstants(const u8 *state, const ReplayConstants *replay
     c.groups = replay->groups ? replay->groups + (pixel ? 64 : 0) : nullptr;
   }
   return c;
+}
+static float Lp2GuestFloat(const u8 *reg, u32 lane) {
+  u32 bits;
+  std::memcpy(&bits, reg + lane * 4, 4);
+  bits = __builtin_bswap32(bits);  // the registers hold the guest's big-endian words
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+static void Lp2PutGuestFloat(u8 *reg, u32 lane, float f) {
+  u32 bits;
+  std::memcpy(&bits, &f, 4);
+  bits = __builtin_bswap32(bits);
+  std::memcpy(reg + lane * 4, &bits, 4);
+}
+static const FloatConstants *Lp2AkridBurnConstants(const FloatConstants &constants, uint64_t ps_hash) {
+  if (ps_hash != 0x2202BBEA097D0546ull) [[likely]]
+    return &constants;
+  const int32_t mode = REXCVAR_GET(lp2_diag_akrid_burn);
+  // lp2-nx t59: the game's own c9-c13 (sphere, edge colour, glow colour, fade, mix weights) once per mode change and
+  // every 600th draw of this shader, so a log shows what the burnt branch got while the Akrid looked white.
+  static int32_t logged = -1;
+  static u32 seen = 0;
+  if (logged != mode || (++seen % 600u) == 0u) {
+    logged = mode;
+    for (u32 r = 9; r <= 13; ++r) {
+      const u8 *g = constants.Register(r);
+      RGPU_INFO("[lp2 akrid] mode {} game c{} = {} {} {} {}", mode, r, Lp2GuestFloat(g, 0), Lp2GuestFloat(g, 1),
+                Lp2GuestFloat(g, 2), Lp2GuestFloat(g, 3));
+    }
+  }
+  if (!mode)
+    return &constants;
+  alignas(16) static u8 regs[256 * 16];
+  static FloatConstants copy;
+  for (u32 r = 0; r < 256; ++r)
+    std::memcpy(regs + r * 16, constants.Register(r), 16);
+  // 1 all burnt, 2 none, 3 all burnt without the burnt texture/glow term (c13.y = 0: the 15/85 mix becomes the
+  // diffuse alone), 4 all burnt without the glow colour (c11 = 0: the burnt texture alone).
+  Lp2PutGuestFloat(regs + 9 * 16, 3, mode == 2 ? -1.0e7f : 1.0e7f);
+  if (mode == 3)
+    Lp2PutGuestFloat(regs + 13 * 16, 1, 0.0f);
+  if (mode == 4)
+    for (u32 l = 0; l < 4; ++l)
+      Lp2PutGuestFloat(regs + 11 * 16, l, 0.0f);
+  copy = FloatConstants{};
+  copy.state = regs;
+  // the bound trackers: whole compares from here (see the declaration)
+  g_bound.ps_constants.replay = 0;
+  g_bound.pushed_ps.replay = 0;
+  return &copy;
 }
 
 // Float constants go by groups of four registers (64 bytes): the unit m_Pending
@@ -11263,10 +11329,15 @@ void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord 
     std::string rts;
     for (u32 i = 0; i < targets.color_count; ++i) {
       const HostSurface *c = targets.colors[i];
-      rts += fmt::format("{}rt{} {:08X} view {:02X} edram format {} bias {} host {}", i ? "; " : "", i, c->guest_va,
-                         c->format_word & 0x3F, (u32(c->color_info_word) >> 16) & 0xFu,
-                         int32_t(u32(c->color_info_word) << 6) >> 26, int(c->format));
+      // lp2-nx t69 (teste75, black regions at 0.75x only): each target's host scale.
+      rts += fmt::format("{}rt{} {:08X} view {:02X} edram format {} bias {} host {} scale {:g}", i ? "; " : "", i,
+                         c->guest_va, c->format_word & 0x3F, (u32(c->color_info_word) >> 16) & 0xFu,
+                         int32_t(u32(c->color_info_word) << 6) >> 26, int(c->format), double(c->scale.Factor()));
     }
+    if (targets.depth)
+      rts += fmt::format("; depth {:08X} {}x{} scale {:g}", targets.depth->guest_va, targets.depth->width,
+                         targets.depth->height, double(targets.depth->scale.Factor()));
+    rts += fmt::format("; frag scale {:g}", double(sc.resolution_scale));
     RGPU_INFO("[drawlog]   targets: {}", rts);
   }
   // lp2-nx (from lp3-nx): an additive draw's (destination factor ONE, ADD: lights, flares, fog accumulations) first 16
@@ -11313,10 +11384,12 @@ void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord 
     // format (0 fraction, 1 integer), swizzle, mip range and mip filter, and the host texture's levels (its own, then
     // the resolve destination's extra ones).
     RGPU_INFO("[drawlog]   tex slot {}: {:08X} base {:05X}000 fmt {} {}x{} {}; exp {} signs {:02X} num {} swz {:03X} "
-              "mips {}-{} mipfilt {} host levels {}+{}",
+              "mips {}-{} mipfilt {} host levels {}+{} scale {:g} code {}",
               r, g_drawlog_tex[r].va, f.BasePage(), u32(f.Format()), w, h, source, f.ExpAdjust(),
               (f.dword[0] >> 2) & 0xFFu, f.dword[3] & 1u, f.Swizzle(), f.MinMipLevel(), f.MaxMipLevel(),
-              u32(f.MipFilter()), t ? t->mip_levels : 0u, t ? t->extra_levels : 0u);
+              u32(f.MipFilter()), t ? t->mip_levels : 0u, t ? t->extra_levels : 0u,
+              t ? double(t->scale.Factor()) : -1.0,  // lp2-nx t69: the host texture's scale and the word's scale code
+              (sc.texture_indices[0][r] >> 26) & 7u);
   }
   // lp2-nx (from lp3-nx's renut_diag_const_ps): for the listed pixel shaders, the first 32 draws of each burst:
   // c0-c8 as the shader reads them (the device's registers with its literal registers, marked L, over them; the NaN
@@ -13332,8 +13405,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PushFloatConstants' tracked case), as if this draw were not there.
   if (ps || ab == 31) {
     const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
-    PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
-                       g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
+    PushFloatConstants(cmd, *Lp2AkridBurnConstants(ps_constants, ps ? ps->hash : 0), ps_used, g_bound.pushed_ps,
+                       ps ? ps->entry : nullptr, g_pushed_buffers.address + kPushedFloatStride,
+                       ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));  // lp2-nx t58: the Akrid burn test
   }
   g_bound.vs_constants.replay = 0;
   g_bound.ps_constants.replay = 0;
@@ -16926,6 +17000,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   constexpr bool pushed = false;
 #endif
   UploadAllocation vs_alloc, ps_alloc;
+  const FloatConstants *ps_used_constants = Lp2AkridBurnConstants(ps_constants, ps ? ps->hash : 0);  // lp2-nx t58
   if (pushed) {
 #if defined(PLUME_DEKO3D)
     plume::RenderCommandList *cmd = s.command_list;
@@ -16933,7 +17008,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // banjo-nx (2026-10-23): the shaders' summaries from their records (DrawSummaryOf), not a memo per draw.
     PushFloatConstants(cmd, vs_constants, vs_used, g_bound.pushed_vs, vs->entry, g_pushed_buffers.address,
                        DrawSummaryOf(*vs));
-    PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
+    PushFloatConstants(cmd, *ps_used_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
     // The replay's dirty masks were cleared for the pushed models: the ring uploads' tracking of them no longer holds.
     g_bound.vs_constants.replay = 0;
@@ -16942,7 +17017,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #endif
   } else {
     vs_alloc = UploadFloatConstants(vs_constants, vs_used, g_bound.vs_constants, vs->entry);
-    ps_alloc = UploadFloatConstants(ps_constants, ps_used, g_bound.ps_constants, ps ? ps->entry : nullptr);
+    ps_alloc = UploadFloatConstants(*ps_used_constants, ps_used, g_bound.ps_constants, ps ? ps->entry : nullptr);
     // banjo-nx (2026-10-19): and the other way round: the uploads cleared the dirty masks the pushed models track.
     g_bound.pushed_vs.replay = 0;
     g_bound.pushed_ps.replay = 0;
@@ -21353,8 +21428,9 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         u32(surface->samples), dest_texture_va, dest_x, dest_y, dest_level, dest_slice, r.x1, r.y1, r.x2, r.y2, flags));
   }
   if (surface && DrawLogFrameLocked(TextureFrameLocked())) [[unlikely]] {  // culdcept-nx (2026-11-19): the draw log's window
-    RGPU_INFO("[drawlog] frame {} resolve {} at {:08X} ({}x{}) -> texture {:08X}, flags {:X}{}{}", TextureFrameLocked(),
-              surface->depth ? "depth" : "colour", surface->guest_va, surface->width, surface->height, dest_texture_va,
+    RGPU_INFO("[drawlog] frame {} resolve {} at {:08X} ({}x{} scale {:g}) -> texture {:08X}, flags {:X}{}{}",
+              TextureFrameLocked(), surface->depth ? "depth" : "colour", surface->guest_va, surface->width,
+              surface->height, double(surface->scale.Factor()), dest_texture_va,  // lp2-nx t69: the source's scale
               flags, (flags & 0x100) ? ", clears the colour after" : "", (flags & 0x200) ? ", clears depth after" : "");
     // lp2-nx (from lp3-nx): the source rect as the game gave it (whole: none given), the Resolve flags' exponent bias
     // (top six bits, signed), the source's EDRAM format and bias (RB_COLOR_INFO) and the destination header's guest
@@ -21509,6 +21585,15 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           dest->resolve_signature = 0;
         }
       }
+    } else if (dest_level != 0 && Lp2ResolveLevelSkipOn()) {
+      // lp2-nx (2026-12-18, t70, test 76: the cutscenes' black background at 0.75x and after a resolution change): a
+      // resolve into a level other than 0 is left out BEFORE the destination is looked up. Looked up with the source's
+      // scale, the 320x180 / 160x90 targets (1x: the strip and quarter rules) made the 640x360 depth-of-field texture
+      // again at 1x, empty, after its level 0 came from the 0.75x 640x360 target; the composite read black. At 720p every
+      // scale is 1x and the texture stayed. Same as the left-out path below, without making the destination again.
+      if (DrawLogFrameLocked(TextureFrameLocked())) [[unlikely]]
+        RGPU_INFO("[drawlog]   resolve into level {} left out before the lookup (lp2_renut_resolve_level_skip)",
+                  dest_level);
     } else if (HostTexture *dest = hb_rs.Time([&] {
                  return GetResolveTextureLocked(dest_texture_va, surface->format, surface->scale, dest_format,
                                                 ResolveCoverPixels(surface, source_rect));  // port 76 (212)

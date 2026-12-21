@@ -133,6 +133,7 @@ std::string FindStackProfileFlag() {
   return {};
 }
 std::atomic<bool> g_stacks_active{false};
+std::atomic<int> g_stacks_live{-1};  // lp2-nx t61: -1 untouched, 0/1 from the menu (RexSwitchPerfSetStacks)
 constexpr u64 kReportSeconds = 10;
 /*
  * Let the game start first. This only delays stack sampling and the first report, which read the
@@ -1522,8 +1523,35 @@ void ProfilerMain(void*) {
 
   size_t rr = 0;
   size_t mode_index = 0;
+  // lp2-nx t60 (2026-12-15): switch_profile_stacks live from the menu (CPU PROFILE), checked once a second; on the
+  // first turn-on the report gets its header (the tools read the image line and "Stack sampling: active").
+  u64 live_check = armGetSystemTick();
+  bool header_done = sample_stacks;
   while (true) {
     __real_svcSleepThread(sample_stacks ? sample_interval_ns : kPassiveIntervalNs);
+    if (armGetSystemTick() - live_check >= tick_freq) {
+      live_check = armGetSystemTick();
+      // t61: an atomic the menu sets (RexSwitchPerfSetStacks), not GetFlagByName: t60's registry-mutex read here
+      // stopped this loop for good ~10 s after boot (teste68: one report, then none, the menu untouched).
+      const int live = g_stacks_live.load(std::memory_order_relaxed);
+      const bool want = live < 0 ? sample_stacks : (!flag_path.empty() || live > 0);
+      if (want != sample_stacks) {
+        sample_stacks = want;
+        g_stacks_active.store(want, std::memory_order_relaxed);
+        if (want) {
+          g_write_reports = true;
+          if (!header_done) {
+            header_done = true;
+            if (FILE* f = std::fopen(ReportPath().c_str(), "a")) {
+              std::fprintf(f, "%s\n", RexAppBuildStamp());
+              std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n\n", g_base, g_text_hi);
+              std::fprintf(f, "Stack sampling: active (%u ms)\n", unsigned(sample_interval_ns / 1000000ULL));
+              std::fclose(f);
+            }
+          }
+        }
+      }
+    }
 
     for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
       const size_t idx = rr;
@@ -2120,6 +2148,7 @@ void __wrap_svcSleepThread(s64 nano) {
  * (1600 or more, 1280-1599, 640-1279, 256-639, under 256).
  */
 // asura-nx: whether stack sampling runs (the profiler overlay's pacing panel says it).
+void RexSwitchPerfSetStacks(bool on) { g_stacks_live.store(on ? 1 : 0, std::memory_order_relaxed); }
 bool RexSwitchPerfStacksActive(void) {
   return g_stacks_active.load(std::memory_order_relaxed);
 }

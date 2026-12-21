@@ -2528,7 +2528,10 @@ namespace plume {
 
     }  // namespace plume
     extern "C" void RexSwitchPerfPresentQuiesce(NWindow *nw);  // sdk/src/ui/switch_perf.cpp (port 145)
+    // lp2-nx t57 (as xmow-nx's nucleo.cpp): the overlay's resolution, set at every swapchain made (it stayed 1280x720)
+    extern "C" void RexSwitchPerfResolution(unsigned w, unsigned h);
     namespace plume {
+    void Deko3DMemoryRoom(uint64_t &heapRoom, uint64_t &processFree);  // plume_deko3d.cpp
 
     void Deko3DSwapChain::destroy() {
         if (!swapchain)
@@ -2561,14 +2564,39 @@ namespace plume {
             w = width ? width : 1280;
             h = height ? height : 720;
         }
+        // lp2-nx t57 (xmow-nx's presentador.cpp): above the mode's own size (1440 docked, 1080 handheld) the images
+        // are made only with their room and 128 MB more in the heap; otherwise the mode's own size, kept as the wanted.
+        const bool tv = appletGetOperationMode() == AppletOperationMode_Console;
+        const uint32_t ownW = tv ? 1920u : 1280u, ownH = tv ? 1080u : 720u;
+        const uint32_t imageCount = std::max<uint32_t>(desc.textureCount, 2);
+        if (wanted && h > ownH) {
+            uint64_t room = 0, processFree = 0;
+            Deko3DMemoryRoom(room, processFree);
+            const uint64_t need = uint64_t(w) * h * 4u * imageCount + (128ull << 20);
+            const uint64_t freed = swapchain ? uint64_t(width) * height * 4u * imageCount : 0;
+            if (room + freed < need) {
+                logf("[lp2 output] %ux%u refused (needs %" PRIu64 " MB, heap room %" PRIu64 " MB): %ux%u", w, h, need >> 20,
+                     (room + freed) >> 20, ownW, ownH);
+                w = ownW;
+                h = ownH;
+                g_wantedSwapChainSize.store(uint64_t(w) << 32 | h, std::memory_order_relaxed);
+            }
+        }
         if (swapchain && w == width && h == height)
             return true;
         destroy();
         if (wanted) {
             uint32_t cw = 0, ch = 0;
             if (nwindowGetDimensions(window, &cw, &ch) != 0 || cw != w || ch != h) {
-                const Result rc = nwindowSetDimensions(window, w, h);
+                Result rc = nwindowSetDimensions(window, w, h);
                 logf("window: %ux%u -> %ux%u (%s)", cw, ch, w, h, R_SUCCEEDED(rc) ? "set" : "failed");
+                if (R_FAILED(rc) && (w != ownW || h != ownH)) {  // lp2-nx t57: the mode's own size then
+                    w = ownW;
+                    h = ownH;
+                    g_wantedSwapChainSize.store(uint64_t(w) << 32 | h, std::memory_order_relaxed);
+                    rc = nwindowSetDimensions(window, w, h);
+                    logf("[lp2 output] window: %ux%u (%s)", w, h, R_SUCCEEDED(rc) ? "set" : "failed");
+                }
             }
         }
         width = w;
@@ -2576,7 +2604,7 @@ namespace plume {
         DkImageFormat format = toDkFormat(desc.format);
         if (format == DkImageFormat_None)
             format = DkImageFormat_RGBA8_Unorm;
-        const uint32_t count = std::max<uint32_t>(desc.textureCount, 2);
+        const uint32_t count = imageCount;
         std::vector<const DkImage *> images;
         for (uint32_t i = 0; i < count; i++) {
             auto t = std::make_unique<Deko3DTexture>(device);
@@ -2611,6 +2639,7 @@ namespace plume {
         const uint32_t interval = std::min<uint32_t>(std::max<uint32_t>(Deko3DGetOptions().swapInterval, 1u), 4u);
         dkSwapchainSetSwapInterval(swapchain, vsync ? interval : 0);
         logf("swapchain: %u images of %ux%u (format %d), swap interval %u", count, w, h, int(format), vsync ? interval : 0u);
+        RexSwitchPerfResolution(w, h);  // lp2-nx t57: the overlay's resolution
         return true;
     }
 

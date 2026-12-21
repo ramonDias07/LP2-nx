@@ -205,7 +205,7 @@ set(RENUT_GAME_NAME "Lost Planet 2")
 # (one app/generated/hot/banjo_hot_bulk_<k>.inc per shard) and each shard k is compiled by src/cpu/banjo_hot_shard_<k>.cpp
 # (two lines: shard 0's, with its number). 12 here; Poker Smash's 7,110 copies took 60 (12 shards of 22 MB of C++ each,
 # one compile holding about 8 GB; 4.4 MB each at 60). A port that raises it adds the new shard files.
-set(BANJO_HOT_SHARD_COUNT 12)
+set(BANJO_HOT_SHARD_COUNT 48)
 math(EXPR _banjo_hot_last_shard "${BANJO_HOT_SHARD_COUNT} - 1")
 set(BANJO_HOT_SHARD_FILES)
 foreach(_shard RANGE 0 ${_banjo_hot_last_shard})
@@ -257,6 +257,10 @@ set(RENUT_SOURCES
     # lists were taken out).
     # LP2: to fill - the movie hook (Katamari's a WMV hook (removed with the Katamari layer), at Katamari's addresses) was taken out.
     src/cpu/banjo_hot_guest.cpp
+    # lp2-nx (2026-12-16): the game's reverb (sub_8270DD10) as native code, self-checked (tools/lp2_native_translate.py).
+    src/cpu/lp2_reverb_native.cpp
+    # lp2-nx t66 (2026-12-17): the menu's MOTION BLUR (OFF / HALF / GAME) over the game's uMotionBlurFilter.
+    src/cpu/lp2_motion_blur.cpp
     ${BANJO_HOT_SHARD_FILES}  # BANJO_HOT_SHARD_COUNT, above
     src/profiler/banjo_pc_profiler.cpp
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.

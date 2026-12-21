@@ -1979,6 +1979,16 @@ constexpr uint64_t kColdFrames = 120;
 // a texture is cold after kColdFramesUrgent frames (still more than the 2 frames in flight).
 constexpr uint64_t kColdFramesUrgent = 8;
 bool g_memory_pressure = false;  // the last check found less than the reserve left
+// lp2-nx t65 (2026-12-16, teste72): the resolve destinations the GPU wrote were never released (KeepGpuWritten), so in
+// a long session they piled up area after area (81 / 174 MB at 4 min, 390 / 503 MB at 44 min) until the heap ran out
+// ("memory emergency", 2255 textures not made: the multiplied image). With memory short, those no draw bound for this
+// many frames (an area left behind) go too. 0: never, as before.
+REXCVAR_DEFINE_INT32(lp2_release_stale_resolves_frames, 9000, "Banjo/Renut",
+                     "lp2-nx (2026-12-16; t66: only with the memory critical): GPU-written textures "
+                     "(resolve destinations) no draw bound for this many frames are released too; 0: kept, as before")
+    .range(0, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_stale_resolves_released = 0;
 
 void EvictColdTexturesLocked(uint64_t reserve) {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
@@ -2013,10 +2023,25 @@ void EvictColdTexturesLocked(uint64_t reserve) {
   const uint64_t cold_frames =
       !slots && (left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical())) ? kColdFramesUrgent : kColdFrames;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();
+  static const uint64_t stale_gpu = uint64_t(std::max(0, int(REXCVAR_GET(lp2_release_stale_resolves_frames))));
+  size_t stale = 0;
   std::vector<u32> cold;
   for (const auto &[va, t] : g_textures) {
-    if (t && t->gpu_written && keep_gpu_written)
+    if (t && t->gpu_written && keep_gpu_written) {
+      // lp2-nx t65: memory short (not the bindless table): an area's resolve destinations long unused go.
+      // lp2-nx t66 (teste73): only when memory is critical (cold_frames urgent), the last step before an emergency: a
+      // released one sampled again is rebuilt from guest memory, which never got its pixels (garbage in a cutscene
+      // 3 s after a release while only "short").
+      if (slots || !stale_gpu || cold_frames != kColdFramesUrgent || g_frame - t->used_frame < stale_gpu)
+        continue;
+      ++stale;
+      static uint32_t va_logged = 0;
+      if (va_logged++ < 64)
+        RGPU_INFO("[renut] memory critical: GPU-written texture {:08X} ({}x{}) unused for {} frames released", va,
+                  t->width, t->height, g_frame - t->used_frame);
+      cold.push_back(va);
       continue;
+    }
     const uint64_t limit = t && t->gpu_written ? kEvictIdleGpuFrames : cold_frames;
     if (!t || g_frame - t->used_frame >= limit)
       cold.push_back(va);
@@ -2027,6 +2052,13 @@ void EvictColdTexturesLocked(uint64_t reserve) {
     ReleaseHostTextureLocked(va);
   }
   banjo::renut_gpu::CountReserveEviction(cold.size());
+  if (stale) {  // lp2-nx t65
+    g_stale_resolves_released += stale;
+    static uint32_t stale_logged = 0;
+    if (stale_logged++ < 32)
+      RGPU_INFO("[renut] memory short: {} GPU-written textures unused for {}+ frames released ({} so far; "
+                "lp2_release_stale_resolves_frames)", stale, stale_gpu, g_stale_resolves_released);
+  }
   static uint32_t logged = 0;
   if (!cold.empty() && logged++ < 32) {
     if (slots) {

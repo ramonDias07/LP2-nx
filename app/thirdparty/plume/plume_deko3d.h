@@ -987,6 +987,7 @@ namespace plume {
         bool refreshPipeline(Deko3DGraphicsPipeline *p, bool &changed);
         bool loadCode(const std::vector<uint8_t> &dksh, DkShader &shader, const char *what, uint32_t *vsInputs = nullptr);
         void compileWorker();
+        void compileHelper(int index);  // lp2-nx (t68): an extra uam thread (holdCompileThreads / gameCompileThreads)
         void applyCompilePriority();
     };
 
@@ -1127,6 +1128,11 @@ namespace plume {
     // banjo-nx (2026-11-20): this thread waits (true) or no longer waits (false) for a pipeline a background thread builds
     // (Renut's render thread in TakePrebuilt): the blocking compiles skip the compile rest meanwhile. Calls in pairs.
     void Deko3DHurryCompiles(bool waiting);
+    // lp2-nx (t68): a shader hold begins (true) or ends (false): the extra uam threads (holdCompileThreads) compile
+    // meanwhile. Calls in pairs.
+    void Deko3DCompileHold(bool on);
+    // lp2-nx (t69): boost mode (FastLoad) is on now: the port's clock thread leaves the clocks alone meanwhile.
+    bool Deko3DCompileBoostActive();
     // banjo-nx (2026-11-01): the shader's GLSL is unpacked by 'loader' when it is needed instead of being kept (see
     // Deko3DGlslSource). The loader must give the same text every time.
     void Deko3DShaderSetGlslLoader(RenderShader *shader, std::function<std::string()> loader);
@@ -1308,9 +1314,18 @@ namespace plume {
         // is the game threads' own (0x3B), so a lower one for the uam thread is refused and it shared the core half
         // and half with them. 100: no rests.
         int backgroundCompileShare = 100;
+        // lp2-nx (t68): uam threads in all (1-3) during a shader hold (Deko3DCompileHold) or while a draw waits for a
+        // compile, and in play. The extra ones take only the compiles a thread waits for (never the background ones).
+        int holdCompileThreads = 1;
+        int gameCompileThreads = 1;
         // banjo-nx (2026-10-23, the user's request): boost mode (CPU 1785 MHz, GPU 76.8 MHz) while a drawing thread
         // waits for a compile, normal again as soon as it is done. Background compiles never boost.
         bool compileWaitBoost = false;
+        // lp2-nx (t69): read instead of compileWaitBoost when set (the menu changes it live); the boost also spans each
+        // shader hold (Deko3DCompileHold).
+        bool (*compileWaitBoostLive)() = nullptr;
+        // lp2-nx (t69): the extra uam threads also take the background compiles (not the cache reads).
+        bool helpersTakeBackground = false;
         // mk9-nx (2026-10-24; port 56): a compile a drawing thread waits for (a generic variant missing from the DKSH
         // cache) is a single back-end pass (uam::compileFast: no CompileBest alternatives, about a quarter of a pixel
         // shader's full compile), stored in the cache as it is. Background compiles stay full. mk9-nx: the fight intros'

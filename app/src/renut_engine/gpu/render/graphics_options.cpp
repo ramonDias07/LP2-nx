@@ -11,6 +11,7 @@
 
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/guest/widescreen.h"
+#include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/render/format.h"
 
 REXCVAR_DEFINE_STRING(renut_shadow_resolution, "Resolution", "Nuts&Bolts/Graphics",
@@ -116,6 +117,15 @@ REXCVAR_DEFINE_STRING(renut_post_process_precision, "High", "Nuts&Bolts/Graphics
                       "uses 16 bits.")
     .allowed({"Game", "High"});
 
+// lp2-nx t65 (2026-12-16, lp3-nx commit 044bca81): the internal resolution now applies (asura_renut_scale_without_composite_list);
+// small strip targets (grading LUTs, the 80x64/64x64 reductions) stay at the console's size.
+REXCVAR_DEFINE_BOOL(lp3_renut_scale_skips_strips, true, "Banjo/Renut",
+                    "lp3-nx (2026-11-25): with the internal resolution below the display's, a single-sampled target "
+                    "a quarter of the screen wide or less, or a quarter of its height or less, stays at the console's "
+                    "size like the post-processing buffers (a scaled grading LUT gave false colours in Lost Planet 3). "
+                    "Off: such targets follow the internal resolution")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
 
 namespace {
@@ -215,6 +225,19 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
                                      REXCVAR_QUERY(bool, lp2_renut_stacked_resolve_alias);  // lp2-nx (from lp3-nx)
   if (lut_targets_1x && !d3d::IsDepthFormat(desc.Format) && width <= 32 && height >= 256)
     return {};
+  // lp3-nx (2026-11-25, test 14; lp2-nx t65): a strip (one side a quarter of the screen's or less) is not a screen
+  // image: the console's size (lp3_renut_scale_skips_strips). Depth and colour alike, so a pair keeps one scale.
+  static const bool skip_strips = REXCVAR_GET(lp3_renut_scale_skips_strips);
+  if (skip_strips && IsDeko3D() && (width * 4 <= GuestScreenWidth() || height * 4 <= kGuestScreenHeight)) {
+    static uint32_t logged = 0;
+    if (resolution.code != 0 && logged < 4) {
+      ++logged;
+      RGPU_INFO("[renut] {} target {}x{} kept at the console's size while the 3D is at {:.3g}x "
+                "(lp3_renut_scale_skips_strips)", d3d::IsDepthFormat(desc.Format) ? "depth" : "colour", width,
+                height, resolution.Factor());
+    }
+    return {};
+  }
   // banjo-nx (2026-10-21, package 36z2): a depth target of a quarter of the screen or less goes with the colour targets
   // of that size (the post-processing buffers' rule, which takes colour only): a 128x128 one at 0.9x under its 128x128
   // colour target at 1x cut its draws to 115x115 (console log of 36z: ten draws a frame).
