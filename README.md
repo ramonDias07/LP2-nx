@@ -88,7 +88,7 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 
 **CPU BOOST / GPU BOOST** (menu; CPU 0/1224/1428/1581/1785, GPU 0/614/768; configuração incluída: CPU 1428, GPU 614): só sob carga (núcleo do jogo mais ocupado ≥ 90 % ou GPU ≥ 99 % por 1 s, ou abaixo de ~24 fps), rechecados a cada 3 s, e se desligam sozinhos. Com a resolução dinâmica ligada, o GPU boost espera a resolução já estar no degrau mais baixo, e a resolução não sobe enquanto o boost está ligado.
 
-**LOAD BOOST** (ligado): enquanto o jogo espera pela compilação de shaders, a CPU vai a 1785 MHz (FastLoad do sistema) até os shaders ficarem prontos.
+**LOAD BOOST** (ligado): enquanto o jogo espera pela compilação de shaders, a CPU vai a 1785 MHz (FastLoad do sistema) até os shaders ficarem prontos. Se o console tiver um overclock externo configurado, o sistema pode usar o boost máximo dessa configuração, que pode passar de 1785 MHz.
 
 ## Compilar a partir do código
 
@@ -153,6 +153,8 @@ yet** — no room is created or found on the Switch. Known issues: dead Akrids t
 of animated, shader compile stutters in new areas, memory limit.
 
 **Menu:** press `+` and `−` together. RESTORE DEFAULTS reads `lp2_padrao.toml`. `L3 + R3` = diagnostic capture.
+
+**LOAD BOOST** (on): while the game waits for shader compilation, the CPU goes to 1785 MHz (system FastLoad) until the shaders are ready. If your console has an external overclock set up, the system may use that setup's own maximum boost clock instead, which can be higher than 1785 MHz.
 
 **Gyro aiming:** off by default. In the port menu: **GYRO AIMING** (OFF / WHILE AIMING / ALWAYS), **GYRO SENSITIVITY** (50% to 500%, default 300%), **GYRO INVERT HORIZONTAL** and **GYRO INVERT VERTICAL**. WHILE AIMING only works with the game's aim zoom on. Player 1 only. Not tested yet inside a VS or in split screen.
 
