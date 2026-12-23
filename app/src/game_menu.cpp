@@ -648,6 +648,27 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   add(T_XBOXLAYOUT, "input_xbox_layout", false, on_off(), 0, Tr(H_XBOXLAYOUT));
   add(T_SIDEWAYS, "input_joycon_sideways", false, on_off(), 0, Tr(H_SIDEWAYS));
   add(T_SIDEWAYS_STICK, "input_joycon_sideways_stick", false, on_off(), 0, Tr(H_SIDEWAYS_STICK));
+  // lp2-nx (2026-12-22, a player's request, the user: "the same as LP3's"): gyro aiming (lp2_gyro.cpp), off by default.
+  auto row = [&](const char* label, const char* key, std::vector<Choice> choices, int def, std::string help) {
+    if (!rex::cvar::GetFlagInfo(key))
+      return;
+    Setting x;
+    x.label = label;
+    x.key = key;
+    x.choices = std::move(choices);
+    x.default_choice = def;
+    x.help = std::move(help);
+    s.push_back(std::move(x));
+  };
+  row("GYRO AIMING", "lp2_gyro_aiming", {Q(kOff, "off"), Q("WHILE AIMING", "aim"), Q("ALWAYS", "always")}, 0,
+      "TURN THE CONTROLLER (OR THE CONSOLE IN HANDHELD) TO AIM. WHILE AIMING: ONLY WITH THE AIM ZOOM ON. APPLIES LIVE.");
+  row("GYRO SENSITIVITY", "lp2_gyro_sensitivity",
+      {C("50%", "50", "50"), C("75%", "75", "75"), C("100%", "100", "100"), C("125%", "125", "125"),
+       C("150%", "150", "150"), C("200%", "200", "200"), C("300%", "300", "300"), C("400%", "400", "400"),
+       C("500%", "500", "500")},
+      6, "HOW FAST THE VIEW TURNS FOR THE SAME MOTION. 100% = 120 DEGREES A SECOND MOVES THE STICK FULLY OVER.");
+  row("GYRO INVERT HORIZONTAL", "lp2_gyro_invert_x", OnOff(), 1, "TURNING THE CONTROLLER LEFT LOOKS RIGHT. APPLIES LIVE.");
+  row("GYRO INVERT VERTICAL", "lp2_gyro_invert_y", OnOff(), 1, "TILTING THE CONTROLLER UP LOOKS DOWN. APPLIES LIVE.");
   // blur-nx (2026-11-18, the user: "add an option to the config please exposed to the user to change the button config
   // combo to open the menu"): input_menu_combo; any other set in the file shows as it is written.
   add(T_MENUBUTTONS, "input_menu_combo", false,

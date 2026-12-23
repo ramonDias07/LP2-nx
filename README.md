@@ -63,6 +63,8 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 
 **Menu do port:** `+` e `−` juntos. **RESTORE DEFAULTS** volta para o `lp2_padrao.toml`. `L3 + R3` faz uma captura de diagnóstico.
 
+**Giroscópio (mira):** desligado por padrão. No menu do port, **GYRO AIMING** (OFF / WHILE AIMING / ALWAYS), **GYRO SENSITIVITY** (50% a 500%, padrão 300%), **GYRO INVERT HORIZONTAL** e **GYRO INVERT VERTICAL**. WHILE AIMING só age com a mira do jogo ligada. Só o jogador 1. Ainda não testado dentro de um VS nem em tela dividida.
+
 **Reportando um bug:** defina `log_level = "info"` em `lp2.toml`, reproduza o bug e abra uma [issue](https://github.com/ramonDias07/LP2-nx/issues) com a pasta `switch/lp2-nx/logs`, seu `lp2.toml` e eventuais pastas `crash_reports`/`fatal_reports`. Volte para `"off"` depois. Inglês ou português estão bem.
 
 ## Estado do port
@@ -151,6 +153,8 @@ yet** — no room is created or found on the Switch. Known issues: dead Akrids t
 of animated, shader compile stutters in new areas, memory limit.
 
 **Menu:** press `+` and `−` together. RESTORE DEFAULTS reads `lp2_padrao.toml`. `L3 + R3` = diagnostic capture.
+
+**Gyro aiming:** off by default. In the port menu: **GYRO AIMING** (OFF / WHILE AIMING / ALWAYS), **GYRO SENSITIVITY** (50% to 500%, default 300%), **GYRO INVERT HORIZONTAL** and **GYRO INVERT VERTICAL**. WHILE AIMING only works with the game's aim zoom on. Player 1 only. Not tested yet inside a VS or in split screen.
 
 **Building:** Windows with the renut_nx_ultimate_base toolchain (set `LP2_TOOLCHAIN` to its portable folder, see
 `tools/lp2_env.bat`) and your own disc dump (`default.xex` SHA-256 above, Title ID `434307ED`, no title update). See
