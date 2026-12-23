@@ -52,12 +52,12 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 | --- | --- |
 | `lp2-nx-v1.0.2.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (configuração recomendada, logs desligados), `lp2_padrao.toml` (usado pelo RESTORE DEFAULTS), `README.txt` |
 | `lp2-nx-chinese-v1.0.2.zip` | `switch/lp2-nx/chinese.dat`: texto e fonte em chinês simplificado. Opcional, só para o chinês. |
-| `lp2-nx-installer-v1.0.2.zip` | Instalador Windows (`portsetup.exe`) — necessário para a primeira instalação. |
+| `lp2-nx-installer-v1.0.2b.zip` | Instalador Windows (`portsetup.exe`) — necessário para a primeira instalação. |
 
 **Nova instalação**
 
 1. Copie a pasta `switch` de `lp2-nx-v1.0.2.zip` para a raiz do cartão SD (e a de `lp2-nx-chinese-v1.0.2.zip`, se quiser chinês).
-2. Em um PC Windows 10/11 x64 (~25 GB livres, 8 GB RAM), rode `portsetup.exe` de `lp2-nx-installer-v1.0.2.zip` com o seu próprio dump do disco do Xbox 360 de Lost Planet 2 (sem title update). Ele gera os arquivos do jogo e os caches de shaders. Os passos estão no `README.txt` do instalador.
+2. Em um PC Windows 10/11 x64 (~25 GB livres, 8 GB RAM), rode `portsetup.exe` de `lp2-nx-installer-v1.0.2b.zip` com o seu próprio dump do disco do Xbox 360 de Lost Planet 2 (sem title update). Ele gera os arquivos do jogo e os caches de shaders. Os passos estão no `README.txt` do instalador.
 3. Copie a pasta `switch` gerada para o SD também, mesclando com a do passo 1.
 4. Inicie `lp2-nx.nro` (um forwarder é recomendado).
 
