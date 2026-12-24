@@ -192,11 +192,14 @@ int Rodar(const fs::path& exe, const std::vector<std::wstring>& args, const fs::
                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return -1;
   SIZE_T tam = 0;
-  InitializeProcThreadAttributeList(nullptr, 1, 0, &tam);
+  InitializeProcThreadAttributeList(nullptr, 2, 0, &tam);
   std::vector<uint8_t> lista(tam);
   auto* attr = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(lista.data());
-  InitializeProcThreadAttributeList(attr, 1, 0, &tam);
+  InitializeProcThreadAttributeList(attr, 2, 0, &tam);
   UpdateProcThreadAttribute(attr, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &h, sizeof(h), nullptr, nullptr);
+  // O filho ja nasce dentro do job (Windows 10+): com o AssignProcessToJobObject depois, o programa fechado entre as duas chamadas
+  // deixava um processo suspenso para sempre (visto em 23/12).
+  const bool no_job = g_job && UpdateProcThreadAttribute(attr, 0, ProcThreadAttributeValue(13, FALSE, TRUE, FALSE), &g_job, sizeof(g_job), nullptr, nullptr);
   STARTUPINFOEXW si{};
   si.StartupInfo.cb = sizeof(si);
   si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -218,7 +221,7 @@ int Rodar(const fs::path& exe, const std::vector<std::wstring>& args, const fs::
   DeleteProcThreadAttributeList(attr);
   CloseHandle(h);
   if (!ok) return -1;
-  if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);
+  if (g_job && !no_job) AssignProcessToJobObject(g_job, pi.hProcess);
   ResumeThread(pi.hThread);
   CloseHandle(pi.hThread);
   int r;

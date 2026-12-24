@@ -7,6 +7,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <thread>
 
 #include "comum.h"
 #include "dksh_cache.h"
@@ -130,8 +131,17 @@ std::map<uint64_t, Rec> ReadPak(const fs::path& path, uint32_t& layout, std::str
 }
 
 int ToolDksh(const std::vector<std::wstring>& a) {
-  if (a.size() < 6) return 1;
-  BuildDkshCache(a[0], {fs::path(a[1])}, a[2], Narrow(a[3]), a[4], fs::path(a[4]).parent_path() / "dksh_tmp", std::stoi(a[5]));
+  if (a.size() < 5) return 1;
+  std::error_code ec;
+  for (int k : {0, 1, 2}) if (!fs::exists(a[k], ec)) Erro("not found: " + Narrow(a[k]) + " (a path with spaces needs \"quotes\")");
+  const fs::path saida = fs::absolute(a[4], ec);
+  if (fs::is_directory(saida, ec) || Minusc(U8(saida.extension())) != ".bin")
+    Erro("the output has to be a file name, not a folder: for example " + U8(saida / "deko3d_shaders.bin"));
+  fs::create_directories(saida.parent_path(), ec);
+  if (!fs::is_directory(saida.parent_path(), ec)) Erro("cannot create the folder " + U8(saida.parent_path()) + " (does the drive exist?)");
+  BuildDkshCache(a[0], {fs::path(a[1])}, a[2], Narrow(a[3]), a[4], fs::path(a[4]).parent_path() / "dksh_tmp",
+                 a.size() > 5 ? std::stoi(a[5]) : int(std::max(3u, std::thread::hardware_concurrency())), true,
+                 a.size() > 6 ? Narrow(a[6]) : std::string(), true);
   return 0;
 }
 
@@ -247,10 +257,13 @@ int ToolMain(int argc, wchar_t** argv) {
     else if (t == L"cmp-dirs") r = ToolCmpDirs(a);
     else if (t == L"dksh-cache") r = ToolDksh(a);
     else if (t == L"compare-dksh") r = ToolCompareDksh(a);
-    if (r == 1) std::fprintf(stderr, "usage: portsetup --tool glsl-opt <in> <out> [jobs] | early-alpha <dir> [trials] [jobs] | compare-pak <a> <b> [report] [dump dir]\n");
+    if (r == 1) std::fprintf(stderr, "usage: portsetup --tool glsl-opt <in> <out> [jobs] | early-alpha <dir> [trials] [jobs] | compare-pak <a> <b> [report] [dump dir] | dksh-cache <list> <glsl dir or deko3d_glsl.bin> <uam.exe> <tag> <out> [jobs] [uam flags] | compare-dksh <a> <b> [report]\n");
     return r;
   } catch (const pc::Falha& f) {
     std::fprintf(stderr, "error: %s\n", f.msg.c_str());
+    return 2;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: bad arguments or a disk problem (%s)\n", e.what());
     return 2;
   }
 }

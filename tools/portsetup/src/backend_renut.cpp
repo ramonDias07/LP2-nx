@@ -702,6 +702,9 @@ struct BackendRenut : Backend {
     ZSTD_freeDCtx(d);
     pc::Log("bdkg: verify: %zu shaders read back, each equal to its GLSL", entries.size());
     fs::remove_all(raiz, ec);
+    if (!ctx.Texto("dksh.list").empty())
+      BuildDkshCache(ctx.Ferramenta("dksh.list"), {fim}, ctx.Ferramenta("dksh.uam"), ctx.Obrig("dksh.tag"), ctx.saida / pc::P8(ctx.Obrig("dksh.out")), ctx.work / "dksh_tmp", ctx.jobs,
+                     ctx.rec->Booleano("dksh.index", false), ctx.Texto("dksh.uam_flags"));
   }
 
   // Le de volta cada registro: indice, tamanhos, GLSL descomprimido (tamanho, XXH3, mascara bool).

@@ -10,7 +10,9 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -65,12 +67,21 @@ int Rodar(const fs::path& exe, const std::vector<std::wstring>& args, const fs::
 template <class F>
 void EmParalelo(size_t n, int jobs, F f) {
   std::atomic<size_t> prox{0};
+  std::mutex mu;
+  std::exception_ptr erro;
   std::vector<std::thread> t;
   for (int k = 0; k < jobs; ++k)
     t.emplace_back([&] {
-      for (size_t i; (i = prox++) < n;) f(i);
+      try {
+        for (size_t i; (i = prox++) < n;) f(i);
+      } catch (...) {  // o primeiro erro para os outros e sobe para quem chamou
+        std::lock_guard<std::mutex> l(mu);
+        if (!erro) erro = std::current_exception();
+        prox = n;
+      }
     });
   for (auto& x : t) x.join();
+  if (erro) std::rethrow_exception(erro);
 }
 // Processos paralelos: threads de hardware limitadas pela RAM livre / gb_por_job.
 int JobsAuto(double gb_por_job);

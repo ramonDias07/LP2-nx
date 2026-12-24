@@ -3,14 +3,14 @@
 # (renut_shader_dump.py, renut_release_shaders.py, deko3d_shaders.py, deko3d_glsl_opt.py, deko3d_shader_package.py).
 # Mesma cadeia do LP3 (renut), com tres diferencas: o XenosRecomp do proprio lp2-nx, o deko3d_glsl_opt.py anterior a
 # 25/11 (fetch_hi = false) e o pacote deko3d_glsl.bin "BDKG" v1 no lugar do shaders_all.pak.
-# deko3d_shaders.bin nao vai: o NRO compila os DKSH na pausa (t71).
+# deko3d_shaders.bin (cache DKSH) entra desde 22/12: sem ele, um cartao limpo trava a cada poucos segundos compilando no console.
 
 [game]
 id        = "lp2"
 title     = "Lost Planet 2 (Xbox 360)"
 folder    = "lp2-nx"        # sdmc:/switch/lp2-nx/ no cartao (lp2-nx.nro, game_root\, deko3d_glsl.bin)
 nro_version = "1.0.2"
-need_gb   = 10              # medido 19/12: game_root 6,7 GB + pico de trabalho 2,0 GB
+need_gb   = 14              # pico medido do ISO ao fim em 23/12 (sessao LP2): 12,12 GB
 done_message = "Put lp2-nx.nro and the other files of the release next to it if they are not there yet."
 
 [disc]
@@ -59,6 +59,20 @@ zstd   = "tools/zstd/zstd.exe"   # zstd 1.5.7 do msys2, o mesmo do deko3d_shader
 level  = 19
 extra_glsl = "data/lp2_runtime_glsl"  # 5 shaders que o jogo monta em execucao (nao estao no disco)
 expect = 42819                   # entradas do deko3d_glsl.bin da v1.0.2
+
+# deko3d_shaders.bin: as variantes compiladas pelo uam do PROPRIO lp2-nx (k9; o tools\uam.exe comum e o pre-p9 e gera outro codigo).
+# A lista (data\lp2_variants.txt, da sessao Port LP2-nx) traz so chave + shader + constantes. O GLSL vem do deko3d_glsl.bin pronto.
+[dksh]
+list  = "data/lp2_variants.txt"
+uam   = "tools/lp2/uam.exe"
+tag   = "uam110-sw8-bnx5"       # kCacheTag do NRO
+out   = "deko3d_shaders.bin"
+need_mb = 3200                  # so shaders: 1,49 GB em partial.bin + 1,49 GB na saida
+index = true                    # + deko3d_shaders.bin.idx, para o primeiro inicio nao varrer o cache inteiro
+
+[[expect]]
+file   = "deko3d_shaders.bin"
+sha256 = ""                     # lista de 22/12 (177361 linhas): ainda sem rodada completa; preencher depois da rodada completa, se o uam sair igual byte a byte
 
 [[expect]]
 file   = "deko3d_glsl.bin"

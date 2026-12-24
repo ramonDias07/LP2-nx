@@ -13,11 +13,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <sstream>
 
 #include "comum.h"
 #include "cripto.h"
+#include "dksh_cache.h"
 #include "fonte.h"
 #include "plugin.h"
 
@@ -58,29 +60,78 @@ void Uso() {
       "  --keep-work  keep <out>\\work (containers, HLSL, SPIR-V...) after a complete run\n"
       "  --verify     only check the hashes of an existing installation in <out>\\switch\\<folder>\n"
       "  --extras     folder with the release files named in the recipe ([[extra]]: the NRO, the toml...); default: the program's folder\n"
-      "Run without arguments to be asked for the recipe and the paths.\n"
+      "Run without arguments (double click) to be asked for everything.\n"
       "Exit codes: 0 ok, 1 wrong arguments, 2 install error (see portsetup.log).");
 }
 
-std::wstring Perguntar(const wchar_t* texto) {
-  std::fputws(texto, stdout);
+std::wstring Perguntar(const std::string& texto) {
+  std::fputs(texto.c_str(), stdout);
   std::fflush(stdout);
-  wchar_t buf[4096];
+  wchar_t buf[8192];
   std::wstring r;
   DWORD lidos = 0, modo = 0;
   HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-  if (GetConsoleMode(in, &modo) && ReadConsoleW(in, buf, DWORD(std::size(buf) - 1), &lidos, nullptr)) r.assign(buf, lidos);
-  else if (std::fgetws(buf, int(std::size(buf)), stdin)) r = buf;
-  while (!r.empty() && (r.back() == L'\n' || r.back() == L'\r' || r.back() == L' ')) r.pop_back();
-  while (!r.empty() && r.front() == L' ') r.erase(r.begin());
-  if (r.size() >= 2 && r.front() == L'"' && r.back() == L'"') r = r.substr(1, r.size() - 2);
+  if (GetConsoleMode(in, &modo)) {
+    if (!ReadConsoleW(in, buf, DWORD(std::size(buf) - 1), &lidos, nullptr) || lidos == 0) Erro("no answer given");
+    r.assign(buf, lidos);
+  } else {  // entrada redirecionada: UTF-8
+    char b8[8192];
+    if (!std::fgets(b8, int(std::size(b8)), stdin)) Erro("no answer given");
+    r = pc::P8(b8).wstring();
+  }
+  auto aparar = [&] {
+    while (!r.empty() && std::wcschr(L"\r\n\t ", r.back())) r.pop_back();
+    while (!r.empty() && std::wcschr(L"\t ", r.front())) r.erase(r.begin());
+  };
+  aparar();
+  if (r.rfind(L"& ", 0) == 0) { r.erase(0, 2); aparar(); }  // arquivo arrastado para uma janela do PowerShell
+  if (r.size() >= 2 && (r.front() == L'"' || r.front() == L'\'') && r.back() == r.front()) r = r.substr(1, r.size() - 2);
+  aparar();
   return r;
+}
+
+// Pergunta ate a resposta ser um numero de 1 a n.
+size_t PerguntarNumero(const std::string& texto, size_t n) {
+  for (;;) {
+    const std::wstring r = Perguntar(texto);
+    if (r.size() == 1 && r[0] >= L'1' && size_t(r[0] - L'0') <= n) return size_t(r[0] - L'0');
+    std::printf("  Type a number from 1 to %zu and press Enter.\n", n);
+  }
+}
+
+// Pergunta a pasta de saida ate ela servir: existe ou pode ser criada, aceita gravar e tem espaco.
+fs::path PerguntarSaida(const std::string& texto, const fs::path& padrao, const std::function<uint64_t(const fs::path&)>& precisa) {
+  for (;;) {
+    const std::wstring r = Perguntar(texto + "\n  [Enter = " + U8(padrao) + "]: ");
+    std::error_code ec;
+    fs::path p = r.empty() ? padrao : fs::absolute(fs::path(r), ec);
+    if (ec || p.empty()) { std::puts("  This is not a valid folder. Try again."); continue; }
+    if ((fs::exists(p, ec) && !fs::is_directory(p, ec)) || pc::Minusc(U8(p.extension())) == ".bin" || pc::Minusc(U8(p.extension())) == ".iso") {
+      std::puts("  This is a file name. Give only the folder: the program names the files. Try again.");
+      continue;
+    }
+    fs::create_directories(p, ec);
+    if (!fs::is_directory(p, ec)) { std::printf("  Cannot create the folder %s (does the drive exist?). Try again.\n", U8(p).c_str()); continue; }
+    const fs::path t = p / "portsetup-write-test.tmp";
+    FILE* f = _wfopen(t.c_str(), L"wb");
+    if (!f) { std::printf("  Cannot write in the folder %s. Choose another one.\n", U8(p).c_str()); continue; }
+    std::fclose(f);
+    fs::remove(t, ec);
+    const uint64_t quer = precisa(p), livre = pc::LivreEm(p);
+    if (livre < quer) {
+      std::printf("  Not enough free space there: %s free, about %s needed. Choose a folder on another drive, or free some space.\n", pc::FormatarBytes(livre).c_str(),
+                  pc::FormatarBytes(quer).c_str());
+      continue;
+    }
+    return p;
+  }
 }
 
 void Pausar(const Opcoes& o) {
   DWORD modo = 0;
   if (!o.interativo || !GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &modo)) return;
-  std::puts("Press any key to close.");
+  std::puts("\nPress any key to close.");
+  FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
   _getch();
 }
 
@@ -98,6 +149,18 @@ Valor LerReceita(const fs::path& p) {
   }
 }
 
+// O que a instalacao ja gravou na saida (uma retomada nao precisa desse espaco de novo).
+uint64_t JaGravado(const fs::path& out) {
+  std::error_code ec;
+  uint64_t n = 0;
+  for (const char* d : {"switch", "work"}) if (fs::is_directory(out / d, ec)) n += pc::TamanhoPasta(out / d);
+  return n;
+}
+uint64_t FaltaDeEspaco(const Valor& rec, const fs::path& out) {
+  const uint64_t quer = uint64_t(rec.Inteiro("game.need_gb", 0)) << 30, tem = JaGravado(out);
+  return quer > tem ? quer - tem : 0;
+}
+
 // ---- etapa 1: entrada -----------------------------------------------------------------------------------------------
 void EtapaEntrada(Contexto& ctx, FonteDisco& fonte) {
   const Valor& rec = *ctx.rec;
@@ -109,7 +172,7 @@ void EtapaEntrada(Contexto& ctx, FonteDisco& fonte) {
   const double precisa_gb = double(rec.Inteiro("game.need_gb", 0));
   if (precisa_gb > 0) {
     const uint64_t livre = pc::LivreEm(ctx.out);
-    if (livre < uint64_t(precisa_gb * double(1ull << 30)))
+    if (livre < FaltaDeEspaco(rec, ctx.out))
       Erro("not enough free disk space for the output folder: " + pc::FormatarBytes(livre) + " free, about " + std::to_string(int(precisa_gb)) +
            " GB needed (value from the recipe).");
   }
@@ -239,6 +302,82 @@ Resultado ConferirArquivos(const Valor& rec, const fs::path& base, bool fatal) {
   return r;
 }
 
+// Os filhos morrem junto com o programa (janela fechada no meio).
+void CriarJob() {
+  pc::g_job = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  SetInformationJobObject(pc::g_job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+}
+
+// A receita permite fazer so o cache DKSH a partir do deko3d_glsl.bin de quem ja tem o jogo?
+bool TemSoShaders(const Valor& rec) { return rec.Texto("pack.format") == "bdkg" && !rec.Texto("dksh.list").empty(); }
+
+// Opcao "so os shaders": pergunta o deko3d_glsl.bin e a pasta de saida; o resto vem da receita. Mesma pasta de trabalho do
+// --tool dksh-cache (<saida>\dksh_tmp): uma rodada parada, por aqui ou pelo comando, continua de onde estava.
+int SoShaders(const Valor& rec, const fs::path& raiz) {
+  const fs::path lista = raiz / pc::P8(rec.Texto("dksh.list")), uam = raiz / pc::P8(rec.Texto("dksh.uam"));
+  const std::string bin = rec.Texto("dksh.out"), pacote = rec.Texto("pack.out", "deko3d_glsl.bin"), pasta = rec.Texto("game.folder");
+  std::error_code ec;
+  for (const auto& f : {lista, uam})
+    if (!fs::is_regular_file(f, ec)) Erro("missing " + U8(f) + ". Unzip the whole installer again and keep all its files together.");
+  const int jobs = pc::JobsAuto(0.25);
+  std::printf("\nThis makes %s, the shaders already compiled for the Switch, from the\n%s you already have. No disc is needed.\n"
+              "%s is in the switch\\%s folder of your SD card (or of the first install).\n\n", bin.c_str(), pacote.c_str(), pacote.c_str(), pasta.c_str());
+  fs::path glsl;
+  for (;;) {
+    const std::wstring r = Perguntar("Path of your " + pacote + "\n  (type it, or drag the file into this window, then press Enter): ");
+    if (r.empty()) { std::puts("  Nothing was typed. Type the path or drag the file here."); continue; }
+    fs::path p(r);
+    if (fs::is_directory(p, ec)) {
+      for (const fs::path& c : {p / pc::P8(pacote), p / pc::P8(pasta) / pc::P8(pacote), p / "switch" / pc::P8(pasta) / pc::P8(pacote)})
+        if (fs::is_regular_file(c, ec)) { p = c; break; }
+      if (fs::is_directory(p, ec)) { std::printf("  There is no %s in %s. Try again.\n", pacote.c_str(), U8(p).c_str()); continue; }
+    }
+    if (!fs::is_regular_file(p, ec)) { std::printf("  File not found: %s. Try again.\n", U8(p).c_str()); continue; }
+    std::puts("  Checking the file...");
+    try {
+      ps::CheckGlslPackage(lista, p, jobs);
+    } catch (const pc::Falha& f) {
+      std::printf("  %s. Try again.\n", f.msg.c_str());
+      continue;
+    } catch (const std::exception& e) {
+      std::printf("  Cannot read this file (%s). Try again.\n", e.what());
+      continue;
+    }
+    glsl = fs::absolute(p, ec);
+    std::puts("  The file is good.\n");
+    break;
+  }
+  fs::path out;
+  for (;;) {
+    out = PerguntarSaida("Output folder", raiz / pc::P8(rec.Texto("game.id") + "-shaders"), [&](const fs::path& p) {
+      std::error_code e2;
+      const uint64_t quer = uint64_t(rec.Inteiro("dksh.need_mb", 3200)) << 20, tem = fs::file_size(p / "dksh_tmp" / "partial.bin", e2);
+      return e2 ? quer : quer > tem ? quer - tem : 0;
+    });
+    if (!fs::exists(out / pc::P8(bin), ec)) break;
+    const std::wstring r = Perguntar("  There is already a " + bin + " in this folder. Replace it? (y/n): ");
+    if (!r.empty() && (r[0] == L'y' || r[0] == L'Y')) break;
+    std::puts("  Then choose another folder.");
+  }
+  pc::LogAbrir(out / "portsetup.log", true);
+  CriarJob();
+  Log("\nportsetup %s: compiled shaders for %s, from %s, output %s", kVersao, rec.Texto("game.title").c_str(), U8(glsl).c_str(), U8(out).c_str());
+  std::puts("This can take a long time; the time left is shown below. You can stop it by closing this\n"
+            "window: run it again with the same output folder and it continues from there.");
+  try {
+    ps::BuildDkshCache(lista, {glsl}, uam, rec.Texto("dksh.tag"), out / pc::P8(bin), out / "dksh_tmp", jobs, true, rec.Texto("dksh.uam_flags"), true);
+  } catch (const pc::Falha& f) {
+    Log("ERROR: %s", f.msg.c_str());
+    std::puts("What was already compiled is kept: run it again with the same output folder to continue.");
+    return 2;
+  }
+  Log("\nDONE. Copy these 2 files:\n  %s\n  %s.idx\nto this folder of your SD card (replace the ones there, if any):\n  /switch/%s/", U8(out / pc::P8(bin)).c_str(), U8(out / pc::P8(bin)).c_str(),
+      pasta.c_str());
+  return 0;
+}
+
 void CopiarArvore(const fs::path& de, const fs::path& para) {
   std::error_code ec;
   for (fs::recursive_directory_iterator it(de, ec), fim; !ec && it != fim; it.increment(ec)) {
@@ -255,6 +394,9 @@ void CopiarArvore(const fs::path& de, const fs::path& para) {
 namespace ps { int ToolMain(int argc, wchar_t** argv); }
 
 int wmain(int argc, wchar_t** argv) {
+  static const UINT cp_antes = GetConsoleOutputCP();  // as mensagens sao UTF-8 (caminhos com acento)
+  SetConsoleOutputCP(CP_UTF8);
+  std::atexit([] { if (cp_antes) SetConsoleOutputCP(cp_antes); });
   if (argc >= 3 && std::wstring(argv[1]) == L"--tool") return ps::ToolMain(argc - 2, argv + 2);
   Opcoes o;
   wchar_t exe[MAX_PATH * 4];
@@ -282,30 +424,46 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 1) {  // duplo clique: pergunta no console
       o.interativo = true;
-      std::printf("portsetup %s - shader files and game data of a Switch port, from your own disc.\n\nRecipes available:\n", kVersao);
+      std::printf("portsetup %s - builds the files of a Switch port that the release cannot include.\n\n", kVersao);
       std::vector<fs::path> lista;
       std::error_code ec;
       if (fs::is_directory(raiz / "receitas", ec))
         for (const auto& f : fs::directory_iterator(raiz / "receitas"))
           if (f.path().extension() == ".toml") lista.push_back(f.path());
       std::sort(lista.begin(), lista.end());
-      if (lista.empty()) Erro("no recipes found in " + U8(raiz / "receitas") + ". The installer folder is damaged; download it again.");
-      for (size_t k = 0; k < lista.size(); ++k) {
-        std::string t = U8(lista[k].stem());
-        try { t = LerReceita(lista[k]).Texto("game.title", t); } catch (...) {}
-        std::printf("  %zu) %s\n", k + 1, t.c_str());
+      if (lista.empty()) Erro("no recipes found in " + U8(raiz / "receitas") + ". Unzip the whole installer again and keep all its files together.");
+      size_t n = 1;
+      if (lista.size() > 1) {
+        for (size_t k = 0; k < lista.size(); ++k) {
+          std::string t = U8(lista[k].stem());
+          try { t = LerReceita(lista[k]).Texto("game.title", t); } catch (...) {}
+          std::printf("  %zu) %s\n", k + 1, t.c_str());
+        }
+        n = PerguntarNumero("Number of the game: ", lista.size());
       }
-      const std::wstring esc = Perguntar(L"Number of the game: ");
-      size_t n = 0;
-      try { n = size_t(std::stoul(esc)); } catch (...) {}
-      if (n < 1 || n > lista.size()) Erro("no recipe chosen");
       o.receita = lista[n - 1].wstring();
-      const std::wstring in = Perguntar(L"Path of your Xbox 360 disc image (.iso) or extracted disc folder: ");
-      if (in.empty()) Erro("no input given");
-      (fs::is_directory(in) ? o.disc : o.iso) = in;
-      const fs::path padrao = raiz / (fs::path(o.receita).stem().wstring() + L"-SD");
-      const std::wstring out = Perguntar((L"Output folder [" + padrao.wstring() + L"]: ").c_str());
-      o.out = out.empty() ? padrao : fs::path(out);
+      const Valor rec = LerReceita(lista[n - 1]);
+      std::printf("Game: %s\n\n", rec.Texto("game.title").c_str());
+      if (TemSoShaders(rec)) {
+        std::printf("  1) Full install, from your Xbox 360 disc (.iso or extracted folder)\n"
+                    "  2) I already have the game installed: make only the compiled shaders\n     (%s), no disc needed\n\n", rec.Texto("dksh.out").c_str());
+        if (PerguntarNumero("Type 1 or 2 and press Enter: ", 2) == 2) {
+          const int r = SoShaders(rec, raiz);
+          pc::LogFechar();
+          Pausar(o);
+          return r;
+        }
+        std::puts("");
+      }
+      for (;;) {
+        const std::wstring in = Perguntar("Path of your Xbox 360 disc image (.iso) or extracted disc folder\n  (type it, or drag it into this window, then press Enter): ");
+        if (in.empty()) { std::puts("  Nothing was typed. Type the path or drag it here."); continue; }
+        if (fs::is_directory(in, ec)) o.disc = in;
+        else if (fs::is_regular_file(in, ec)) o.iso = in;
+        else { std::printf("  Not found: %s. Try again.\n", U8(fs::path(in)).c_str()); continue; }
+        break;
+      }
+      o.out = PerguntarSaida("Output folder", raiz / (fs::path(o.receita).stem().wstring() + L"-SD"), [&](const fs::path& p) { return FaltaDeEspaco(rec, p); });
     }
     if (o.receita.empty() || o.out.empty()) { Uso(); return 1; }
     if (!o.verificar && o.inicio == 0 && o.iso.empty() == o.disc.empty()) { Uso(); return 1; }
@@ -317,6 +475,7 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: bad arguments (%s)\n", e.what());
+    Pausar(o);
     return 1;
   }
 
@@ -359,10 +518,7 @@ int wmain(int argc, wchar_t** argv) {
 
     fs::create_directories(ctx.logs);
     pc::LogAbrir(o.out / "portsetup.log", o.inicio > 0);
-    pc::g_job = CreateJobObjectW(nullptr, nullptr);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(pc::g_job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    CriarJob();
     if (!cripto::Aes128Dec::SelfTest()) Erro("AES self test failed");
     ctx.jobs = o.jobs > 0 ? o.jobs : pc::JobsAuto(double(rec.Inteiro("translate.ram_per_job_mb", 1500)) / 1024.0);
     Log("portsetup %s: %s, recipe %s, %d parallel processes, output %s", kVersao, rec.Texto("game.title", id).c_str(), U8(rpath.filename()).c_str(), ctx.jobs,
