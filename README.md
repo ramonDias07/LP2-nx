@@ -61,7 +61,7 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 3. Copie a pasta `switch` gerada para o SD também, mesclando com a do passo 1.
 4. Inicie `lp2-nx.nro` (um forwarder é recomendado).
 
-**Menu do port:** `+` e `−` juntos. **RESTORE DEFAULTS** volta para o `lp2_padrao.toml`. `L3 + R3` faz uma captura de diagnóstico.
+**Menu do port:** `+` e `−` juntos. **RESTORE DEFAULTS** volta para o `lp2_padrao.toml`.
 
 **Giroscópio (mira):** desligado por padrão. No menu do port, **GYRO AIMING** (OFF / WHILE AIMING / ALWAYS), **GYRO SENSITIVITY** (50% a 500%, padrão 300%), **GYRO INVERT HORIZONTAL** e **GYRO INVERT VERTICAL**. WHILE AIMING só age com a mira do jogo ligada. Só o jogador 1. Ainda não testado dentro de um VS nem em tela dividida.
 
@@ -152,7 +152,7 @@ work, also with the online code on. Audio plays (game and CGs). Chinese (Simplif
 yet** — no room is created or found on the Switch. Known issues: dead Akrids turn white/silver, transitions are black instead
 of animated, shader compile stutters in new areas, memory limit.
 
-**Menu:** press `+` and `−` together. RESTORE DEFAULTS reads `lp2_padrao.toml`. `L3 + R3` = diagnostic capture.
+**Menu:** press `+` and `−` together. RESTORE DEFAULTS reads `lp2_padrao.toml`.
 
 **LOAD BOOST** (on): while the game waits for shader compilation, the CPU goes to 1785 MHz (system FastLoad) until the shaders are ready. If your console has an external overclock set up, the system may use that setup's own maximum boost clock instead, which can be higher than 1785 MHz.
 
