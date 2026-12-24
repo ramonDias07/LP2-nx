@@ -67,6 +67,17 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 
 **Reportando um bug:** defina `log_level = "info"` em `lp2.toml`, reproduza o bug e abra uma [issue](https://github.com/ramonDias07/LP2-nx/issues) com a pasta `switch/lp2-nx/logs`, seu `lp2.toml` e eventuais pastas `crash_reports`/`fatal_reports`. Volte para `"off"` depois. Inglês ou português estão bem.
 
+### ⚡ Quer mais desempenho? Use o boost automático
+
+Aperte `+` e `−` juntos para abrir o menu do port. Os boosts só ligam quando o jogo pesa e desligam sozinhos.
+
+| Opção | Padrão | Até |
+| --- | --- | --- |
+| CPU BOOST | 1428 MHz | 1785 MHz |
+| GPU BOOST | 614 MHz | 768 MHz |
+
+Valores maiores gastam mais bateria e esquentam mais o console.
+
 ## Estado do port
 
 | Área | Estado (testes no Switch, release v1.0.2) |
@@ -151,6 +162,17 @@ work, also with the online code on. Audio plays (game and CGs). Chinese (Simplif
 (PRESS START and MAIN MENU stay in English). Online (System Link / Live over Xenia Canary Netplay's server) **does not work
 yet** — no room is created or found on the Switch. Known issues: dead Akrids turn white/silver, transitions are black instead
 of animated, shader compile stutters in new areas, memory limit.
+
+### ⚡ Want more performance? Use the auto boost
+
+Press `+` and `−` together to open the port menu. The boosts only turn on when the game is heavy, then turn off by themselves.
+
+| Option | Default | Up to |
+| --- | --- | --- |
+| CPU BOOST | 1428 MHz | 1785 MHz |
+| GPU BOOST | 614 MHz | 768 MHz |
+
+Higher values use more battery and make the console warmer.
 
 **Menu:** press `+` and `−` together. RESTORE DEFAULTS reads `lp2_padrao.toml`.
 
