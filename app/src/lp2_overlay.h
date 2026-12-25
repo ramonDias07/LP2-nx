@@ -23,6 +23,7 @@
 
 #include "imgui.h"
 #include "lp2_clock.h"
+#include "lp2_update.h"
 #include "renut_engine/gpu/banjo_renut_deko3d.h"  // CompilesInFlight (lp2-nx, the shader notice)
 #include "renut_engine/gpu/backend/render_thread.h"  // ShaderHoldLeft (lp2-nx, 2026-12-05, shader hold)
 #include "renut_engine/overlays/app_imgui.h"       // AppImGuiReady (port 66)
@@ -44,6 +45,13 @@ class OverlayDialog final : public rex::ui::ImGuiDialog {
   // Cheap: called by the drawer at every pump tick (not always: the drawer stops at the first dialog that wants one, so
   // OnDraw updates the notice too). While false the drawer builds no ImGui frame at all.
   bool WantsFrame() const override {
+    // lp2-nx (2026-12-24): a version just installed counts as good once the pump has run 20 s (lp2_update.cpp).
+    static const auto first = std::chrono::steady_clock::now();
+    static bool confirmed = false;
+    if (!confirmed && std::chrono::steady_clock::now() - first > std::chrono::seconds(20)) {
+      confirmed = true;
+      lp2::update::Confirm();
+    }
     return REXCVAR_GET(lp2_show_fps) || UpdateNotice() || Holding();
   }
 

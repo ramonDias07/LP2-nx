@@ -199,7 +199,12 @@ struct XNetStartupParams {
   uint8_t cfgQosPairWaitTimeInSeconds;
 };
 
-XNetStartupParams xnet_startup_params = {};
+// lp2-nx (2026-12-23, teste94): the console's defaults, and a zero in the title's own parameters keeps the default,
+// as Xenia Canary Netplay (xnet.h, Update_XNetStartupParams). All zeros before: Lost Planet 2 reads the parameters
+// back with XNetGetOpt and cuts its session's QoS data to cfgQosDataLimitDiv4 * 4 (sub_828E0F50), so the Switch's room
+// was published with 0 bytes of data (XNetQosListen flags 1, no SET_DATA; Xenia: 53 bytes, flags 5) and the other
+// console did not list it.
+XNetStartupParams xnet_startup_params = {0, 0, 8, 32, 16, 16, 8, 32, 64, 2, 3, 8, 2};
 
 bool FakeLive();                                                             // xam_user.cpp (xam_fake_live)
 void LiveTrace(const char* what, uint32_t a, uint32_t b, uint32_t result);  // xam_user.cpp
@@ -207,7 +212,13 @@ void LiveTrace(const char* what, uint32_t a, uint32_t b, uint32_t result);  // x
 u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
   if (params) {
     assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
-    std::memcpy(&xnet_startup_params, params, sizeof(XNetStartupParams));
+    auto* dest = reinterpret_cast<uint8_t*>(&xnet_startup_params);
+    const auto* src = reinterpret_cast<const uint8_t*>(params.host_address());
+    for (size_t i = 0; i < sizeof(XNetStartupParams); ++i) {
+      if (src[i]) dest[i] = src[i];
+    }
+    REXKRNL_INFO("[NET] XNetStartup: QoS data limit {} bytes, {} probe retries", xnet_startup_params.cfgQosDataLimitDiv4 * 4,
+                 xnet_startup_params.cfgQosProbeRetries);
   }
 
   auto xam = REX_KERNEL_STATE()->GetKernelModule<XamModule>("xam.xex");
@@ -236,6 +247,17 @@ u32 NetDll_XNetStartupEx_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params, 
 u32 NetDll_XNetGetSystemLinkPort_entry(u32 caller, mapped_u16 port) {
   (void)caller;
   if (port) *port = 3074;
+  return X_ERROR_SUCCESS;
+}
+
+// lp2-nx (2026-12-23, teste94): a bare stub before. Lost Planet 2 calls it on the host's XNADDR when the player
+// selects a System Link session (sub_828DDAE0: 1 = Xbox 360 sets bit 1 of the peer's flags, 2 = Windows PC bit 2) and,
+// with neither, shows "Could not connect." without one packet sent: 3 stub calls for the test's 3 refusals. Every
+// peer is an Xbox 360 title here (XNET_XNADDR_PLATFORM_XBOX360).
+u32 NetDll_XNetGetXnAddrPlatform_entry(u32 caller, mapped_void addr, mapped_u32 platform) {
+  (void)caller;
+  (void)addr;
+  if (platform) *platform = 1;
   return X_ERROR_SUCCESS;
 }
 
@@ -563,7 +585,21 @@ void FreeQos(uint32_t qos_address) {
   mem->SystemHeapFree(qos_address);
 }
 
-u32 NetplayQosLookup(u32 num_remote_consoles, u32 session_ids_ptrs, u32 num_gateways, u32 probes_count,
+// lp2-nx t88: a room's QoS data: from the server when it is up, from the console that has the room when the server is not
+// there or does not know it; a server that was not up is asked again last. System Link rooms only (ids 00 to 0F).
+long RoomQos(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body) {
+  const bool lan = ((session_id >> 56) & 0xF0) == 0;
+  const bool up = np::ServerUp();
+  if (!lan || up) {
+    const long code = np::QoSGet(session_id, body);
+    if (!lan || (code == 200 && !body->empty())) return code;
+    body->clear();
+  }
+  if (np::QoSAskLan(ip, session_id, body)) return 200;
+  return up ? 404 : np::QoSGet(session_id, body);
+}
+
+u32 NetplayQosLookup(u32 num_remote_consoles, u32 addresses_ptrs, u32 session_ids_ptrs, u32 num_gateways, u32 probes_count,
                      u32 event_handle, mapped_u32 qos_ptr) {
   if (!qos_ptr) return kWsaEacces;
   auto* mem = REX_KERNEL_MEMORY();
@@ -572,6 +608,13 @@ u32 NetplayQosLookup(u32 num_remote_consoles, u32 session_ids_ptrs, u32 num_gate
     const auto* ptrs = mem->TranslateVirtual<rex::be<uint32_t>*>(session_ids_ptrs);
     for (uint32_t i = 0; i < num_remote_consoles; ++i) {
       session_ids.push_back(np::XnkidToUint64(mem->TranslateVirtual<np::X_XNKID*>(ptrs[i])));
+    }
+  }
+  std::vector<uint32_t> ips(session_ids.size(), 0);
+  if (addresses_ptrs) {
+    const auto* ptrs = mem->TranslateVirtual<rex::be<uint32_t>*>(addresses_ptrs);
+    for (size_t i = 0; i < ips.size(); ++i) {
+      if (ptrs[i]) ips[i] = np::PeerIp(mem->TranslateVirtual<np::X_XNADDR*>(ptrs[i]));
     }
   }
   const uint32_t count = num_remote_consoles + num_gateways;
@@ -590,13 +633,13 @@ u32 NetplayQosLookup(u32 num_remote_consoles, u32 session_ids_ptrs, u32 num_gate
     g_qos_lookups[qos_address] = state;
   }
   const uint32_t probes = probes_count;
-  auto run = [qos_address, session_ids, count, probes, event_handle, state] {
+  auto run = [qos_address, session_ids, ips, count, probes, event_handle, state] {
     auto* mem = REX_KERNEL_MEMORY();
     auto* qos = mem->TranslateVirtual<XNQOS*>(qos_address);
     for (uint32_t i = 0; i < count && !state->cancelled; ++i) {
       XNQOSINFO& info = qos->info[i];
       std::vector<uint8_t> body;
-      const long code = i < session_ids.size() ? np::QoSGet(session_ids[i], &body) : 204;
+      const long code = i < session_ids.size() ? RoomQos(ips[i], session_ids[i], &body) : 204;
       if (code == 200 && !body.empty() && !state->cancelled) {
         const uint16_t len = static_cast<uint16_t>(std::min<size_t>(body.size(), 0xFFFF));
         const uint32_t data_ptr = mem->SystemHeapAlloc(len);
@@ -735,7 +778,7 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
     if (std::memcmp(mac, addr->abEnet, 6) == 0) {
       *out = np::LocalIp() ? np::LocalIp() : np::kLoopback;
     } else {
-      *out = uint32_t(addr->inaOnline);
+      *out = np::PeerIp(addr);  // lp2-nx t88: inaOnline, or the local address in the same house
     }
     return X_ERROR_SUCCESS;
   }
@@ -773,6 +816,25 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, u32 in_addr, ppc_ptr_t<XNADDR> x
 }
 
 // https://www.google.com/patents/WO2008112448A1?cl=en
+// lp2-nx t87: these three were empty stubs, which leave r3 as it came in: the caller, 1. Lost Planet 2 closes a member's
+// connection when XNetConnect is not 0 (0x828751A8), so the joining console dropped the host 30 ms after JoinAns
+// ("Communication error. Connection lost."), and it goes on only at XNET_CONNECT_STATUS_CONNECTED (0x82875258).
+// There is no key exchange here: the address is reachable as it is, as in Xenia's netplay fork.
+u32 NetDll_XNetConnect_entry(u32 caller, u32 in_addr) {
+  if (!np::Enabled()) return 1;
+  REXKRNL_INFO("[NET] XNetConnect {} -> 0", np::IpToString(in_addr));
+  return X_ERROR_SUCCESS;
+}
+u32 NetDll_XNetGetConnectStatus_entry(u32 caller, u32 in_addr) {
+  if (!np::Enabled()) return 1;
+  return 2;  // XNET_CONNECT_STATUS_CONNECTED
+}
+u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
+  if (!np::Enabled()) return 1;
+  REXKRNL_INFO("[NET] XNetUnregisterInAddr {}", np::IpToString(in_addr));
+  return X_ERROR_SUCCESS;
+}
+
 // Reserves a port for use by system link
 u32 NetDll_XNetSetSystemLinkPort_entry(u32 caller, u32 port) {
   return 1;
@@ -906,7 +968,7 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 num_remote_consoles, u32 remote_a
                                u32 service_ids, u32 probes_count, u32 bits_per_second, u32 flags,
                                u32 event_handle, mapped_u32 qos_ptr) {
   if (!np::Enabled()) return KeepStub("__imp__NetDll_XNetQosLookup", caller);
-  return NetplayQosLookup(num_remote_consoles, session_ids_ptrs, num_gateways, probes_count, event_handle,
+  return NetplayQosLookup(num_remote_consoles, remote_addresses_ptrs, session_ids_ptrs, num_gateways, probes_count, event_handle,
                           qos_ptr);
 }
 
@@ -1655,15 +1717,15 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
 REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
 REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
 REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
+REX_EXPORT(__imp__NetDll_XNetConnect, rex::kernel::xam::NetDll_XNetConnect_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
 REX_EXPORT(__imp__NetDll_XNetGetBroadcastVersionStatus,
            rex::kernel::xam::NetDll_XNetGetBroadcastVersionStatus_entry)
-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
+REX_EXPORT(__imp__NetDll_XNetGetConnectStatus, rex::kernel::xam::NetDll_XNetGetConnectStatus_entry)
 REX_EXPORT(__imp__NetDll_XNetGetSystemLinkPort, rex::kernel::xam::NetDll_XNetGetSystemLinkPort_entry)
-REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
+REX_EXPORT(__imp__NetDll_XNetGetXnAddrPlatform, rex::kernel::xam::NetDll_XNetGetXnAddrPlatform_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
 REX_EXPORT(__imp__NetDll_XNetQosGetListenStats, rex::kernel::xam::NetDll_XNetQosGetListenStats_entry)
 REX_EXPORT(__imp__NetDll_XNetQosLookup, rex::kernel::xam::NetDll_XNetQosLookup_entry)
@@ -1673,7 +1735,7 @@ REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
 REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
 REX_EXPORT(__imp__NetDll_XNetStartupEx, rex::kernel::xam::NetDll_XNetStartupEx_entry)
 REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
+REX_EXPORT(__imp__NetDll_XNetUnregisterInAddr, rex::kernel::xam::NetDll_XNetUnregisterInAddr_entry)
 REX_EXPORT(__imp__NetDll_XNetUnregisterKey, rex::kernel::xam::NetDll_XNetUnregisterKey_entry)
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);

@@ -41,16 +41,21 @@
 #include "upnp.h"
 
 #if defined(__SWITCH__)
+#include <arpa/inet.h>
+#include <cerrno>
 #include <curl/curl.h>
+#include <netinet/in.h>
 #include <switch.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 // lp3-nx t84: Xenia Canary Netplay's public server by default, and netplay_online to turn it all off (the menu's
 // PROFILE tab has both).
 REXCVAR_DEFINE_STRING(netplay_api_address, "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/", "Kernel",
-                      "lp3-nx netplay: Xenia-WebServices address (e.g. http://192.168.0.10:36000). Empty: no "
+                      "lp3-nx netplay: Xenia-WebServices address (e.g. http://192.168.1.10:36000). Empty: no "
                       "network activity, the game runs offline as before");
-REXCVAR_DEFINE_BOOL(netplay_online, false,  // lp2-nx 10/12: off until proven on the console (LP3 ships it on)
+REXCVAR_DEFINE_BOOL(netplay_online, true,  // lp2-nx t89 (2026-12-25): on, proven on the console (tests 101-103); LP3 ships it on
                      "Kernel",
                     "lp3-nx netplay: play online through netplay_api_address. false: no network activity");
 REXCVAR_DEFINE_BOOL(netplay_log, true, "Kernel", "lp3-nx netplay: [NET] lines for requests, sessions and addresses");
@@ -71,8 +76,8 @@ std::atomic<bool> g_connected{false};
 std::atomic<bool> g_initializing{false};
 std::string g_base;  // address with a trailing '/'
 uint64_t g_mac = 0;
-uint32_t g_online_ip = 0;
-uint32_t g_local_ip = 0;
+std::atomic<uint32_t> g_online_ip{0};
+std::atomic<uint32_t> g_local_ip{0};
 
 std::mutex g_state_mutex;  // properties, ports, caches
 std::map<uint32_t, Property> g_properties;
@@ -289,7 +294,8 @@ bool Heartbeat() {
   curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   // t84: a sleeping free Heroku server takes several seconds to wake up
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);  // lp2-nx t88: 10 s; no internet held the start
+  // (the wake-up time below comes after the connection)
   curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 25000L);
   const CURLcode code = curl_easy_perform(curl);
   long status = 0;
@@ -401,6 +407,96 @@ void RegisterPlayer() {
 // fork XLiveAPI::DeleteAllSessionsByMac
 void DeleteSessionsByMac() { Delete("DeleteSessions/" + MacToString(g_mac, true)); }
 
+// --- LAN answers (lp2-nx t88) ----------------------------------------------------------------------------------------
+// System Link finds a room by broadcast, but the room's QoS data (Lost Planet 2: 53 bytes, without them the room is not
+// listed) went only through the room server. Here the console that has the room answers for them itself, on one UDP port:
+// two Switches on one network need no server and no internet. Xenia does not speak this; with it the server stays the way.
+constexpr uint16_t kLanPort = 37088;
+constexpr size_t kLanHead = 20;        // "LP2Q", type, 3 zero bytes, title id, session id
+constexpr size_t kLanMaxData = 1200;   // one datagram
+constexpr uint8_t kLanAsk = 1;
+constexpr uint8_t kLanAnswer = 2;
+
+void LanHead(uint8_t* p, uint8_t type, uint64_t session_id) {
+  std::memset(p, 0, kLanHead);
+  std::memcpy(p, "LP2Q", 4);
+  p[4] = type;
+  StoreBe32(p + 8, REX_KERNEL_STATE()->title_id());
+  StoreBe32(p + 12, static_cast<uint32_t>(session_id >> 32));
+  StoreBe32(p + 16, static_cast<uint32_t>(session_id));
+}
+bool LanHeadIs(const uint8_t* p, size_t n, uint8_t type, uint64_t* session_id) {
+  if (n < kLanHead || std::memcmp(p, "LP2Q", 4) != 0 || p[4] != type) return false;
+  if (LoadBe32(p + 8) != REX_KERNEL_STATE()->title_id()) return false;
+  *session_id = (uint64_t(LoadBe32(p + 12)) << 32) | LoadBe32(p + 16);
+  return true;
+}
+
+#if defined(__SWITCH__)
+// Not blocking: a call that waits holds one of the few sessions of the system's socket service.
+void LanAnswerLoop() {
+  int fd = -1;
+  uint8_t in[64];
+  std::vector<uint8_t> out;
+  uint32_t logged = 0;
+  for (;;) {
+    bool hosting;
+    {
+      std::lock_guard lock(g_state_mutex);
+      hosting = g_systemlink_id != 0;
+    }
+    if (!hosting) {
+      if (fd >= 0) close(fd);
+      fd = -1;
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      continue;
+    }
+    if (fd < 0) {
+      fd = socket(AF_INET, SOCK_DGRAM, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_port = htons(kLanPort);
+      a.sin_addr.s_addr = htonl(INADDR_ANY);
+      if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        if (logged++ < 4) NET_LOG("[NET] lan: port {} not open (errno {})", kLanPort, errno);
+        if (fd >= 0) close(fd);
+        fd = -1;
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        continue;
+      }
+      if (logged++ < 4) NET_LOG("[NET] lan: answering for the room on port {}", kLanPort);
+    }
+    sockaddr_in from{};
+    socklen_t from_size = sizeof(from);
+    const ssize_t n = recvfrom(fd, in, sizeof(in), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &from_size);
+    if (n < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {  // the console slept, the network changed: open it again
+        close(fd);
+        fd = -1;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      continue;
+    }
+    uint64_t session_id = 0;
+    if (!LanHeadIs(in, static_cast<size_t>(n), kLanAsk, &session_id)) continue;
+    {
+      std::lock_guard lock(g_state_mutex);
+      auto it = g_qos_cache.find(session_id);
+      if (session_id != g_systemlink_id || it == g_qos_cache.end() || it->second.empty() ||
+          it->second.size() > kLanMaxData)
+        continue;
+      out.resize(kLanHead + it->second.size());
+      std::memcpy(out.data() + kLanHead, it->second.data(), it->second.size());
+    }
+    LanHead(out.data(), kLanAnswer, session_id);
+    const ssize_t sent = sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr*>(&from), from_size);
+    if (logged++ < 40)
+      NET_LOG("[NET] lan: room {:016X} asked by {}: {} bytes sent", session_id, IpToString(ntohl(from.sin_addr.s_addr)),
+              static_cast<int>(sent));
+  }
+}
+#endif
+
 void DoInit() {
   g_initializing = true;
   std::string address = REXCVAR_GET(netplay_api_address);
@@ -417,16 +513,20 @@ void DoInit() {
 #endif
   LoadOrCreateMac();
   g_local_ip = QueryLocalIp();
+#if defined(__SWITCH__)
+  static std::thread* lan = new std::thread(LanAnswerLoop);  // lp2-nx t88: kept for the life of the process
+  (void)lan;
+#endif
   const bool up = Heartbeat();
   if (up) {
     g_connected = true;  // routes below go out
     const uint32_t ip = Whoami();
-    g_online_ip = ip ? ip : g_local_ip;
+    g_online_ip = ip ? ip : g_local_ip.load();
     DownloadPortMappings();
     RegisterPlayer();
     DeleteSessionsByMac();
   } else {
-    g_online_ip = g_local_ip;
+    g_online_ip = g_local_ip.load();
   }
   if (!REXCVAR_GET(netplay_api_address).empty())  // lp2-nx: no router forwarding in the LAN mode
     UpnpStart();  // t84: router forwarding for hosting over the internet
@@ -516,12 +616,47 @@ uint64_t OnlineXuid() {
   });
   return xuid;
 }
+// lp2-nx t87: a player who never chose a name was "User" on every console, and Lost Planet 2 refuses a room whose owner
+// has the player's own name ("Could not connect."). "User" + 4 digits made from the console's id: the same at every
+// start, nothing written, and the id cannot be read back from them. "User" if the console does not tell its id.
+std::string DefaultGamertag() {
+#if defined(__SWITCH__)
+  uint64_t id = 0;
+  if (R_SUCCEEDED(splInitialize())) {
+    if (R_FAILED(splGetConfig(SplConfigItem_DeviceId, &id))) id = 0;
+    splExit();
+  }
+  if (id) {
+    id ^= id >> 33;
+    id *= 0xFF51AFD7ED558CCDull;
+    id ^= id >> 33;
+    id *= 0xC4CEB9FE1A85EC53ull;
+    id ^= id >> 33;
+    return "User" + std::to_string(1000 + id % 9000);
+  }
+#endif
+  return "User";
+}
 void MacBytes(uint8_t out[6]) {
   for (int i = 0; i < 6; ++i) out[i] = static_cast<uint8_t>(g_mac >> (40 - 8 * i));
 }
 uint64_t MachineIdFromMac(uint64_t mac) { return 0xFA00000000000000ull | (mac & 0xFFFFFFFFFFFFull); }
 uint32_t OnlineIp() { return g_online_ip; }
 uint32_t LocalIp() { return g_local_ip; }
+
+// lp2-nx (2026-12-23, teste88): the address a broadcast has to go to. Horizon's network stack (FreeBSD's) sends
+// 255.255.255.255 by the default route, to the router alone: the game's System Link search returned 22 bytes sent and a
+// listener on the same LAN got nothing. The subnet's own broadcast address (ip | ~mask) goes out as a real broadcast.
+uint32_t BroadcastIp() {
+#if defined(__SWITCH__)
+  u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
+  if (R_SUCCEEDED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &dns1, &dns2)) && ip && mask) {
+    const u32 all = ip | ~mask;  // network order in memory -> host-order number
+    return LoadBe32(reinterpret_cast<const uint8_t*>(&all));
+  }
+#endif
+  return kBroadcast;
+}
 
 std::string IpToString(uint32_t ip) {
   char buf[16];
@@ -542,11 +677,88 @@ std::string MacToString(uint64_t mac, bool upper) { return Hex(mac & 0xFFFFFFFFF
 // fork XLiveAPI::IpGetConsoleXnAddr (logged in to Live: online IP in both fields, player port).
 void IpGetConsoleXnAddr(X_XNADDR* out) {
   std::memset(out, 0, sizeof(X_XNADDR));
-  out->ina = g_online_ip;
-  out->inaOnline = g_online_ip;
+#if defined(__SWITCH__)
+  {  // lp2-nx t88: the network may come up, or change, after the start (at most one question every 2 s)
+    static std::mutex refresh_mutex;
+    static std::chrono::steady_clock::time_point last{};
+    std::unique_lock refresh(refresh_mutex, std::try_to_lock);
+    const auto now = std::chrono::steady_clock::now();
+    if (refresh.owns_lock() && now - last > std::chrono::seconds(2)) {
+      last = now;
+      const uint32_t before = g_local_ip.load();
+      const uint32_t ip = QueryLocalIp();
+      if (ip && ip != before) {
+        if (!g_connected.load() || g_online_ip.load() == before) g_online_ip = ip;
+        g_local_ip = ip;
+        NET_LOG("[NET] this console's address is now {}", IpToString(ip));
+      }
+    }
+  }
+#endif
+  // lp2-nx t88: ina is the address on this network. It had the online one too: with an internet room server two consoles
+  // of one house were given the router's outside address (PeerIp chooses).
+  out->ina = g_local_ip.load() ? g_local_ip.load() : g_online_ip.load();
+  out->inaOnline = g_online_ip.load();
   out->wPortOnline = kPlayerPort;
   out->abOnline[16] = 1;  // PLATFORM_TYPE::Xbox360
   MacBytes(out->abEnet);
+}
+
+// lp2-nx t88: where a player is reached. Behind the same outside address as this console, or with no room server on this
+// side, by the address on the local network; else by the online one.
+uint32_t PeerIp(const X_XNADDR* addr) {
+  const uint32_t lan = addr->ina, online = addr->inaOnline;
+  if (!lan || lan == kLoopback) return online;
+  if (!online || lan == online) return lan;
+  return online == g_online_ip.load() || !g_connected.load() ? lan : online;
+}
+
+bool ServerUp() { return g_connected.load(); }
+
+// Asks the console that has the room for its QoS data. 3 questions, 0.36 s at most: the game may be waiting for it.
+bool QoSAskLan(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body) {
+#if defined(__SWITCH__)
+  if (!ip || ip == kLoopback || ip == kBroadcast) return false;
+  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return false;
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(kLanPort);
+  to.sin_addr.s_addr = htonl(ip);
+  uint8_t ask[kLanHead];
+  LanHead(ask, kLanAsk, session_id);
+  std::vector<uint8_t> in(kLanHead + kLanMaxData);
+  const auto start = std::chrono::steady_clock::now();
+  bool ok = false;
+  for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+    sendto(fd, ask, sizeof(ask), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+    while (!ok && std::chrono::steady_clock::now() < end) {
+      sockaddr_in from{};
+      socklen_t from_size = sizeof(from);
+      const ssize_t n =
+          recvfrom(fd, in.data(), in.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &from_size);
+      uint64_t id = 0;
+      if (n > static_cast<ssize_t>(kLanHead) && from.sin_addr.s_addr == to.sin_addr.s_addr &&
+          LanHeadIs(in.data(), static_cast<size_t>(n), kLanAnswer, &id) && id == session_id) {
+        body->assign(in.begin() + kLanHead, in.begin() + n);
+        ok = true;
+      } else if (n < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    }
+  }
+  close(fd);
+  NET_LOG("[NET] lan: room {:016X} at {}: {} ({} bytes, {} ms)", session_id, IpToString(ip), ok ? "answered" : "no answer",
+          ok ? body->size() : 0,
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+  return ok;
+#else
+  (void)ip;
+  (void)session_id;
+  (void)body;
+  return false;
+#endif
 }
 
 void XnAddrFromSession(const SessionJson& session, X_XNADDR* out) {

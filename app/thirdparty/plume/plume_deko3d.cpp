@@ -2312,7 +2312,7 @@ namespace plume {
                     if (pick != compileQueue.end())
                         break;
                     const uint64_t now = armTicksToNs(armGetSystemTick());
-                    if (compileRestUntilNs <= now) {
+                    if (compileRestUntilNs <= now || g_compileHold.load(std::memory_order_relaxed) > 0) {  // lp2-nx t84: no rest in a hold
                         pick = compileQueue.begin();
                         break;
                     }
@@ -2421,7 +2421,7 @@ namespace plume {
             // next compile no drawing thread waits for starts after it (see the loop's top).
             {
                 const int share = g_deko3dOptions.backgroundCompileShare;
-                if (share > 0 && share < 100) {
+                if (share > 0 && share < 100 && g_compileHold.load(std::memory_order_relaxed) == 0) {
                     const uint64_t now = armTicksToNs(armGetSystemTick());
                     const uint64_t rest = (now - t0) * uint64_t(100 - share) / uint64_t(share);
                     std::lock_guard<std::mutex> lock(compileMutex);

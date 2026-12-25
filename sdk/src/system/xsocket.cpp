@@ -417,12 +417,26 @@ int XSocket::Shutdown(int how) {
   return ret;
 }
 
+// lp2-nx (2026-12-23, teste92): on the Switch every recvfrom of the game failed with EFAULT (WSAGetLastError 10014) and
+// a System Link host never saw a search: its buffer is guest memory (80896 bytes there), which Horizon's socket service
+// does not take for a large transfer (the 22-byte sendto, copied, went through). Host memory in between, for the four
+// calls. A receive is capped at a UDP datagram's most; a stream's recv may return less than asked.
+constexpr uint32_t kBounceReceiveMax = 0x10000;
+std::vector<uint8_t>& BounceBuffer(size_t size) {
+  thread_local std::vector<uint8_t> buffer;
+  if (buffer.size() < size) buffer.resize(size);
+  return buffer;
+}
+
 int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   if (offline_) {
     return RecvFrom(buf, buf_len, flags, nullptr, nullptr);
   }
-  const int ret = recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
+  const uint32_t host_len = std::min(buf_len, kBounceReceiveMax);
+  std::vector<uint8_t>& host = BounceBuffer(host_len);
+  const int ret = recv(native_handle_, reinterpret_cast<char*>(host.data()), host_len, flags);
   if (ret < 0) last_error_ = WsaFromErrno(errno);
+  if (ret > 0) std::memcpy(buf, host.data(), size_t(ret));
   return ret;
 }
 
@@ -487,15 +501,23 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
 
   sockaddr_in nfrom;
   socklen_t nfromlen = sizeof(sockaddr_in);
-  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+  const uint32_t host_len = std::min(buf_len, kBounceReceiveMax);  // lp2-nx (teste92): see BounceBuffer
+  std::vector<uint8_t>& host = BounceBuffer(host_len);
+  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(host.data()), host_len, flags,
                      (sockaddr*)&nfrom, &nfromlen);
   if (ret < 0) last_error_ = WsaFromErrno(errno);
+  if (ret > 0) std::memcpy(buf, host.data(), size_t(ret));
   if (from) {
     from->sin_family = 2;                            // AF_INET (lp3-nx: BSD hosts have sin_len first)
     from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
     from->sin_port = ntohs(nfrom.sin_port);         // lp3-nx netplay: was stored in network order twice
     if (netplay::Enabled()) from->sin_port = netplay::UnmapPort(from->sin_port);  // t69: the guest's port
     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
+    if (ret > 0 && netplay::LogEnabled()) {  // teste89: does anything reach the game's socket (the first 30)
+      static std::atomic<int> said{0};
+      if (said.fetch_add(1) < 30)
+        REXSYS_INFO("[NET] game recvfrom: {} bytes from {:08X}:{}", ret, uint32_t(from->sin_addr), uint16_t(from->sin_port));
+    }
   }
 
   if (from_len) {
@@ -509,7 +531,9 @@ int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   if (offline_) {
     return int(buf_len);  // never connected: sent to nobody
   }
-  const int ret = send(native_handle_, reinterpret_cast<const char*>(buf), buf_len, flags);
+  std::vector<uint8_t>& host = BounceBuffer(buf_len);  // lp2-nx (teste92): see BounceBuffer
+  if (buf_len) std::memcpy(host.data(), buf, buf_len);
+  const int ret = send(native_handle_, reinterpret_cast<const char*>(host.data()), buf_len, flags);
   if (ret < 0) last_error_ = WsaFromErrno(errno);
   return ret;
 }
@@ -552,11 +576,23 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
   if (to) {
     uint16_t port = to->sin_port;
     if (netplay::Enabled()) port = netplay::MapConnectPort(port);
-    nto = HostSockaddr(port, to->sin_addr);
+    uint32_t addr = to->sin_addr;
+    // lp2-nx (2026-12-23, teste88): 255.255.255.255 never left the console's router (see netplay::BroadcastIp).
+    if (netplay::Enabled() && addr == netplay::kBroadcast) {
+      addr = netplay::BroadcastIp();
+      static std::atomic<uint32_t> said{0};
+      if (netplay::LogEnabled() && said.fetch_add(1) < 12) {
+        REXSYS_INFO("[NET] game sendto broadcast: {} bytes to {}.{}.{}.{}:{} instead of 255.255.255.255", buf_len,
+                    addr >> 24, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF, port);
+      }
+    }
+    nto = HostSockaddr(port, addr);
   }
 
   (void)to_len;
-  const int ret = sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+  std::vector<uint8_t>& host = BounceBuffer(buf_len);  // lp2-nx (teste92): see BounceBuffer
+  if (buf_len) std::memcpy(host.data(), buf, buf_len);
+  const int ret = sendto(native_handle_, reinterpret_cast<char*>(host.data()), buf_len, flags,
                          to ? reinterpret_cast<sockaddr*>(&nto) : nullptr, to ? sizeof(nto) : 0);
   if (ret < 0) last_error_ = WsaFromErrno(errno);
   return ret;

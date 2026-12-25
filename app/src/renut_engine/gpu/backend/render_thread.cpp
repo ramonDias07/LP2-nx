@@ -1451,9 +1451,10 @@ std::string LateInputReport() {
 // the game thread waits here, at its frame boundary, until the pipeline prebuild and the deko3d compiles drain: one
 // loading pause instead of hundreds of hitches in play. Game thread only (QueueFrame's caller).
 namespace {
-constexpr int kHoldStartJobs = 16;         // pipelines ready to build that start a hold
+constexpr int kHoldStartJobs = 101;        // pipelines ready to build that start a hold (lp2-nx t84, the user: only above 100; was 16)
 constexpr int kHoldMaxMs = 90000;          // the most one hold lasts
 constexpr int kHoldQuietMs = 500;          // nothing left for this long ends it
+constexpr int kHoldQuietCacheMs = 100;     // lp2-nx t78 (teste83: 0.6 s holds, 0.5 of it this wait): the same when nothing was compiled
 constexpr int kHoldPollMs = 50;
 constexpr int kHoldCheckMs = 100;          // the backlog (a mutex) is looked at this often when no hold is on
 constexpr int kHoldCooldownMs = 2000;      // after a hold, none starts for this long
@@ -1545,7 +1546,8 @@ void ShaderHold() {
         quiet = true;
         quiet_since = t;
       }
-      if (t - quiet_since >= std::chrono::milliseconds(kHoldQuietMs))
+      const bool cache_only = !g_shader_hold_new.load(std::memory_order_relaxed);
+      if (t - quiet_since >= std::chrono::milliseconds(cache_only ? kHoldQuietCacheMs : kHoldQuietMs))
         break;
     } else {
       quiet = false;

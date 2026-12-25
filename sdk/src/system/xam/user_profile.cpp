@@ -22,6 +22,10 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
 
+namespace rex::kernel::xam::netplay {
+std::string DefaultGamertag();  // xlive_api.cpp
+}
+
 // pokersmash-nx (2026-11-25, its handoff 3: the PC profile run's fast fail in XamUserWriteProfileSettings).
 REXCVAR_DEFINE_BOOL(pokersmash_profile_save_no_throw, true, "Kernel",
                     "A title-specific profile setting is saved without a throw and without a write through a null "
@@ -81,7 +85,8 @@ UserProfile::UserProfile() {
   xuid_ = 0xB13EBABEBABEBABE;
   name_ = "User";
   if (const std::string tag = REXCVAR_GET(user_gamertag); IsGamertagValid(tag)) {
-    name_ = tag;
+    // lp2-nx t87: a name never chosen gets this console's digits (xlive_api.cpp)
+    name_ = tag == "User" ? rex::kernel::xam::netplay::DefaultGamertag() : tag;
   } else {
     REXSYS_WARN("user_gamertag \"{}\" is not a valid gamertag: \"User\" instead", tag);
   }

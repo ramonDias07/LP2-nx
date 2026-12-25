@@ -495,7 +495,8 @@ std::vector<Setting> MakeProfile() {
     x.restart = true;
     x.choices = {Q("User", "User")};  // LoadValues puts the current tag here
     x.help = "YOUR NAME ONLINE, ON XENIA'S SERVERS AND FOR XENIA PLAYERS: 1 TO 15 CHARACTERS, A LETTER FIRST, THEN "
-             "LETTERS, DIGITS AND SINGLE SPACES. TOUCH THE NAME OR PRESS A: THE SWITCH KEYBOARD. TAKEN AT THE NEXT START";
+             "LETTERS, DIGITS AND SINGLE SPACES. TOUCH THE NAME OR PRESS A: THE SWITCH KEYBOARD. TAKEN AT THE NEXT START. "
+             "LEFT AS User: User AND 4 DIGITS OF THIS CONSOLE. TWO PLAYERS WITH THE SAME NAME CANNOT JOIN EACH OTHER";
     s.push_back(std::move(x));
   }
   Setting id;
@@ -515,11 +516,11 @@ std::vector<Setting> MakeProfile() {
     x.key = key;
     x.restart = true;
     x.choices = OnOff();
-    x.default_choice = def;  // lp2-nx t52: the cvar's own default (ONLINE off in LP2 until proven)
+    x.default_choice = def;  // lp2-nx t52: the cvar's own default (ONLINE on since t89)
     x.help = std::move(help);
     s.push_back(std::move(x));
   };
-  on_off_row("ONLINE", kOnlineKey, 1,
+  on_off_row("ONLINE", kOnlineKey, 0,
              "PLAY WITH XENIA AND SWITCH PLAYERS: XBOX LIVE AND SYSTEM LINK IN THE GAME'S MENUS GO TO THE SERVER BELOW. "
              "OFF: NO NETWORK USE AT ALL. TAKEN AT THE NEXT START");
   if (rex::cvar::GetFlagInfo(kServerKey)) {
@@ -669,6 +670,10 @@ std::vector<Setting> MakeSettings(const std::string& file) {
       6, "HOW FAST THE VIEW TURNS FOR THE SAME MOTION. 100% = 120 DEGREES A SECOND MOVES THE STICK FULLY OVER.");
   row("GYRO INVERT HORIZONTAL", "lp2_gyro_invert_x", OnOff(), 1, "TURNING THE CONTROLLER LEFT LOOKS RIGHT. APPLIES LIVE.");
   row("GYRO INVERT VERTICAL", "lp2_gyro_invert_y", OnOff(), 1, "TILTING THE CONTROLLER UP LOOKS DOWN. APPLIES LIVE.");
+#ifdef LP2_AREA_TOUR
+  row("TEST: AREA TOUR", "lp2_area_tour", {Q(kOff, "off"), Q("ONE JUMP", "one"), Q("TOUR", "tour")}, 0,
+      "TEST BUILD ONLY. IN A CAMPAIGN MISSION: ONE JUMP GOES TO THE NEXT AREA, TOUR GOES ON EVERY MINUTE.");
+#endif
   // blur-nx (2026-11-18, the user: "add an option to the config please exposed to the user to change the button config
   // combo to open the menu"): input_menu_combo; any other set in the file shows as it is written.
   add(T_MENUBUTTONS, "input_menu_combo", false,
@@ -852,6 +857,18 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     x.always_in_file = false;
     x.help = "DIAGNOSTIC, WITH GPU PROFILE ON: SPLITS THE GPU TIME BY SHADER AND COUNTS THE PIXELS DRAWN (SLOWER WHILE ON). "
              "TURN BOTH ON IN A HEAVY PART, PLAY 2-3 MINUTES, THEN SET BOTH BACK TO OFF. LIVE.";
+    s.push_back(std::move(x));
+  }
+  // lp2-nx (2026-12-24): the update at the start (lp2_update.cpp). English only, as the rows around.
+  if (rex::cvar::GetFlagInfo("lp2_update_check")) {
+    Setting x;
+    x.label = "AUTO UPDATE";
+    x.key = "lp2_update_check";
+    x.restart = true;
+    x.choices = on_off();  // 0 On, 1 Off
+    x.default_choice = 0;  // On
+    x.help = "WITH INTERNET, THE GAME LOOKS FOR A NEWER VERSION OF THE PORT WHEN IT OPENS, INSTALLS IT AND OPENS IT. THE OLD ONE "
+             "STAYS AS LP2-NX.NRO.PREVIOUS.";
     s.push_back(std::move(x));
   }
   // lp2-nx (2026-12-06, as LP3): the restore rows, last (English only, as the clock rows).

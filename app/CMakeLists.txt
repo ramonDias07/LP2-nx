@@ -222,6 +222,8 @@ set(RENUT_SOURCES
     src/katamari_keys.cpp
     src/game_menu.cpp  # blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R on the Switch, F8 on the PC)
     src/lp2_gyro.cpp  # lp2-nx (2026-12-22): gyro aiming on the right stick (from lp3-nx)
+    src/lp2_syslink_log.cpp  # lp2-nx (2026-12-23): why a System Link host answers a search or not (netplay_log)
+    src/lp2_update.cpp  # lp2-nx (2026-12-24): with internet, installs the newest release's lp2-nx.nro at the start
     src/lp2_zh.cpp  # lp2-nx zh (2026-12-06): Chinese text and font from chinese.dat (zh/ next to the NRO)
     src/gamer_picture.cpp  # pokersmash-nx (2026-11-25): the gamer picture from a Switch user's icon (keys off here)
     src/shader_prep_screen.cpp  # S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
@@ -267,6 +269,18 @@ set(RENUT_SOURCES
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
     src/native/nfsmw_nativo_captura.cpp
 )
+# lp2-nx (2026-12-23): the tour of the campaign's areas (shader collection). Test builds only, never in a release.
+option(LP2_AREA_TOUR "Test build: jump between the campaign's areas from the menu" OFF)
+if(LP2_AREA_TOUR)
+    list(APPEND RENUT_SOURCES src/lp2_area_tour.cpp)
+    set_source_files_properties(src/game_menu.cpp PROPERTIES COMPILE_DEFINITIONS LP2_AREA_TOUR=1)
+endif()
+# lp2-nx (2026-12-23): the updater compares the release's upload time with this build's (a build made after the release is
+# never offered it): the time of each configure. nlohmann's json.hpp comes with the SDK's inja.
+string(TIMESTAMP LP2_BUILD_UNIX "%s" UTC)
+set_source_files_properties(src/lp2_update.cpp PROPERTIES
+    COMPILE_DEFINITIONS LP2_BUILD_UNIX=${LP2_BUILD_UNIX}
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/thirdparty/inja/third_party/include")
 
 # Keyboard + mouse needs a desktop window; the Switch gets no-op hooks instead.
 if(REXGLUE_PLATFORM_SWITCH)
@@ -1129,7 +1143,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
         AUTHOR "Author: Houndbr - Base by ChanseyIsTheBest - renut_nx_ultimate_base"
-        VERSION "1.0.2"
+        VERSION "1.1.0"
         ${RENUT_ICON_ARG})
 endif()
 

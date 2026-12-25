@@ -635,7 +635,9 @@ REXCVAR_DEFINE_INT32(banjo_renut_prebuild_release_s, 180, "Banjo/Enhancements",
                      "meanwhile: the same pixels). 0: they stay built")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(banjo_deko3d_background_compile_share, 10, "Banjo/Enhancements",
+// lp2-nx t84 (2026-12-24, the user's rule, from di-nx): in play, fewer than 101 new shaders compile slowly in the
+// background: 40 % of a core, one thread, the game's own priority. A hold (above 100) still goes at full speed.
+REXCVAR_DEFINE_INT32(banjo_deko3d_background_compile_share, 40, "Banjo/Enhancements",
                      "deko3d renderer (2026-10-23): the share of its core (percent, 1-100) the background shader "
                      "compiles may use. The uam thread cannot run below the game's threads (0x3B is an application's "
                      "lowest priority) and took about half of core 2 from them while a backlog compiled; after each "
@@ -654,19 +656,19 @@ REXCVAR_DEFINE_INT32(lp2_shader_threads_hold, 3, "Banjo/Threads",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // lp2-nx (t69, test 75, the user: compiles as fast as possible, in holds and in play, the game slower meanwhile): the uam threads'
 // priority, and whether the background compiles rest in play.
-REXCVAR_DEFINE_INT32(lp2_shader_compile_priority, 0x3A, "Banjo/Threads",
+REXCVAR_DEFINE_INT32(lp2_shader_compile_priority, 0x3B, "Banjo/Threads",
                      "Priority of the shader compile (uam) threads while they compile (idle, they take no CPU). 0x3A: "
                      "just above the game's own threads (0x3B), below its audio (0x2B) and kernel dispatch (0x2C): a "
                      "compile goes first and the game slows meanwhile. 0x3B: shared with the game, as before t69. 0: "
                      "banjo_deko3d_compile_priority")
     .range(0, 0x3B)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(lp2_shader_game_fast, true, "Banjo/Threads",
+REXCVAR_DEFINE_BOOL(lp2_shader_game_fast, false, "Banjo/Threads",
                     "In play, the background shader compiles (the specialised variants; the draws use the generic one "
                     "meanwhile) never rest (banjo_deko3d_background_compile_share ignored) and the extra uam threads "
                     "(lp2_shader_threads_game) take them too. false: as before t69")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(lp2_shader_threads_game, 2, "Banjo/Threads",
+REXCVAR_DEFINE_INT32(lp2_shader_threads_game, 1, "Banjo/Threads",
                      "Shader compile (uam) threads in all, 1-3, while the game plays (the pipeline prebuild's compiles; "
                      "the draws use the generic shader meanwhile). The extra ones run at the lowest priority an "
                      "application gets. 1: one thread, as before t68")

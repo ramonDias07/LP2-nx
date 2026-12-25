@@ -73,6 +73,7 @@ void MacBytes(uint8_t out[6]);                 // abEnet order
 uint64_t MachineIdFromMac(uint64_t mac);       // 0xFA00000000000000 | mac (fork GetMachineId)
 uint32_t OnlineIp();                           // host-order number (whoami, else the nifm address)
 uint32_t LocalIp();                            // host-order number of the console's interface (0 if unknown)
+uint32_t BroadcastIp();                        // lp2-nx (2026-12-23): the subnet's broadcast address (255.255.255.255 if unknown)
 std::string IpToString(uint32_t ip);           // host-order number -> dotted
 uint32_t StringToIp(const std::string& s);     // dotted -> host-order number (0 on error)
 std::string MacToString(uint64_t mac, bool upper);  // 12 hex digits
@@ -232,6 +233,10 @@ void SessionPreJoin(uint64_t session_id, const std::set<uint64_t>& xuids);
 bool QoSPost(uint64_t session_id, const std::vector<uint8_t>& data);
 // Returns the HTTP status (200 with a body, 204 without one); body filled on 200.
 long QoSGet(uint64_t session_id, std::vector<uint8_t>* body);
+// lp2-nx t88: System Link without a room server
+bool ServerUp();                         // the room server answered (asks nothing)
+uint32_t PeerIp(const X_XNADDR* addr);   // the address a player is reached at from here
+bool QoSAskLan(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body);  // the room's data from its own console
 bool UpdateQoSCache(uint64_t session_id, const std::vector<uint8_t>& payload);
 // t71: posts the last QoS data the game set for a session that has none yet (no-op without one).
 void PostLastQoS(uint64_t session_id, const char* why);

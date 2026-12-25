@@ -49,6 +49,7 @@ void Install(const std::filesystem::path& package);  // lp2-nx zh (2026-12-06): 
 #include <rex/ui/window.h>
 //#include <rex/discord_rpc.h>
 #include <cstdlib>
+#include "lp2_update.h"
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -178,6 +179,7 @@ public:
     // (src/me, from masseffect-nx) and the emulated Xenos GPU plugin is not loaded (ReXApp only loads it
     // when config.graphics is empty).
     void OnPreSetup(rex::RuntimeConfig& config) override {
+        lp2::update::LogStart();  // lp2-nx (2026-12-24): what the update at the start did
         banjo::ApplyMasterSwitches();
 #if REX_PLATFORM_SWITCH
         // Before the Vulkan device exists (the graphics system creates it after this). Mesa's own disk cache

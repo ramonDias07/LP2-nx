@@ -4,6 +4,9 @@
 # (docs/lp2-notes.md); every other value is still the base's and unmeasured for this game: no log, no profilers, no
 # diagnostics; rex_crash.log and rex_stderr.log stay.
 gpu_plugin = ""
+# lp2-nx (2026-12-23, teste86): the System Link thread waits on a periodic timer with due time 0 (the year 1601), which
+# overflowed and never fired: no room could be made or found. A time in the past now fires at once.
+banjo_xtimer_clamp_past = true
 masseffect_renderer_native = false
 gpu_allow_invalid_fetch_constants = true
 readback_memexport = false
@@ -183,7 +186,7 @@ banjo_renut_device_swizzle = true
 banjo_renut_fur_shells = 1
 banjo_renut_portrait_fur_shells = 1
 banjo_deko3d_uam_wide_rows = true
-banjo_renut_game_gamma = false
+banjo_renut_game_gamma = true
 banjo_renut_store_cards = true
 banjo_renut_cpu_memos = true
 banjo_renut_pipeline_memo = true
