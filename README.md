@@ -156,7 +156,8 @@ the port's source code (GPL-3.0). The game itself is not included — you need y
 
 **New in v1.1.0:** automatic update check (asks before downloading), experimental online over System Link ([guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md)), the game's own
 brightness setting now works, and fewer pauses for shaders. To update from v1.0.2, replace only `lp2-nx.nro` in
-`switch/lp2-nx/`.
+`switch/lp2-nx/`. It is the same file that is inside the main zip: it is also published on its own because the
+game's automatic update downloads it. For a new install, get the zip instead.
 
 **What's in the port:** PGO + LTO build; shader compilation notice with a countdown on the first visit to each area
 (later visits do not pause); dynamic resolution — handheld 540–720, docked 540–1080 (720p handheld / 1080p docked output);
