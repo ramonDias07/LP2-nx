@@ -5,7 +5,7 @@ o código PowerPC do jogo para ARM64, e o desenho usa o **reNut**, um renderizad
 versão da [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base).
 
 > [!NOTE]
-> **Primeira release: v1.0.2.** LP2-nx, o port não oficial de **Lost Planet 2** para Nintendo Switch (Xbox 360), já está disponível para download no GitHub: https://github.com/ramonDias07/LP2-nx/releases/tag/v1.0.2. Este repositório contém o código-fonte do port (GPL-3.0). O jogo não vem nas releases — você precisa do seu próprio dump do disco do Xbox 360.
+> **Versão atual: v1.1.0.** LP2-nx, o port não oficial de **Lost Planet 2** para Nintendo Switch (Xbox 360), já está disponível para download no GitHub: https://github.com/ramonDias07/LP2-nx/releases/tag/v1.1.0. Este repositório contém o código-fonte do port (GPL-3.0). O jogo não vem nas releases — você precisa do seu próprio dump do disco do Xbox 360.
 
 [Instalação](#instalação) · [Estado](#estado-do-port) · [Créditos](#créditos-e-referências) · [English overview](#english-overview)
 
@@ -46,17 +46,20 @@ Todos os projetos de origem e suas licenças estão em [THIRD_PARTY_NOTICES.md](
 
 ## Instalação
 
-Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.0.2:
+Baixe a release v1.1.0 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.1.0:
 
 | Arquivo | Conteúdo |
 | --- | --- |
-| `lp2-nx-v1.0.2.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (configuração recomendada, logs desligados), `lp2_padrao.toml` (usado pelo RESTORE DEFAULTS), `README.txt` |
+| `lp2-nx.nro` | Só para atualizar: troque este arquivo em `switch/lp2-nx/`. |
+| `lp2-nx-v1.1.0.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (configuração recomendada, log leve de avisos e erros), `lp2_padrao.toml` (usado pelo RESTORE DEFAULTS), `README.txt` |
 | `lp2-nx-chinese-v1.0.2.zip` | `switch/lp2-nx/chinese.dat`: texto e fonte em chinês simplificado. Opcional, só para o chinês. |
 | `lp2-nx-installer-v1.0.2b.zip` | Instalador Windows (`portsetup.exe`) — necessário para a primeira instalação. |
 
+**Atualizar da v1.0.2:** baixe `lp2-nx.nro` e troque só esse arquivo em `switch/lp2-nx/`. Configurações, saves e shaders continuam como estão. Depois disso, com internet, o jogo procura versão nova ao iniciar e pergunta antes de baixar.
+
 **Nova instalação**
 
-1. Copie a pasta `switch` de `lp2-nx-v1.0.2.zip` para a raiz do cartão SD (e a de `lp2-nx-chinese-v1.0.2.zip`, se quiser chinês).
+1. Copie a pasta `switch` de `lp2-nx-v1.1.0.zip` para a raiz do cartão SD (e a de `lp2-nx-chinese-v1.0.2.zip`, se quiser chinês).
 2. Em um PC Windows 10/11 x64 (~25 GB livres, 8 GB RAM), rode `portsetup.exe` de `lp2-nx-installer-v1.0.2b.zip` com o seu próprio dump do disco do Xbox 360 de Lost Planet 2 (sem title update). Ele gera os arquivos do jogo e os caches de shaders. Os passos estão no `README.txt` do instalador.
 3. Copie a pasta `switch` gerada para o SD também, mesclando com a do passo 1.
 4. Inicie `lp2-nx.nro` (um forwarder é recomendado).
@@ -65,7 +68,7 @@ Baixe a release v1.0.2 em https://github.com/ramonDias07/LP2-nx/releases/tag/v1.
 
 **Giroscópio (mira):** desligado por padrão. No menu do port, **GYRO AIMING** (OFF / WHILE AIMING / ALWAYS), **GYRO SENSITIVITY** (50% a 500%, padrão 300%), **GYRO INVERT HORIZONTAL** e **GYRO INVERT VERTICAL**. WHILE AIMING só age com a mira do jogo ligada. Só o jogador 1. Ainda não testado dentro de um VS nem em tela dividida.
 
-**Reportando um bug:** defina `log_level = "info"` em `lp2.toml`, reproduza o bug e abra uma [issue](https://github.com/ramonDias07/LP2-nx/issues) com a pasta `switch/lp2-nx/logs`, seu `lp2.toml` e eventuais pastas `crash_reports`/`fatal_reports`. Volte para `"off"` depois. Inglês ou português estão bem.
+**Reportando um bug:** defina `log_level = "info"` em `lp2.toml`, reproduza o bug e abra uma [issue](https://github.com/ramonDias07/LP2-nx/issues) com a pasta `switch/lp2-nx/logs`, seu `lp2.toml` e eventuais pastas `crash_reports`/`fatal_reports`. Volte para `"warn"` depois. Inglês ou português estão bem.
 
 ### ⚡ Quer mais desempenho? Use o boost automático
 
@@ -80,7 +83,7 @@ Valores maiores gastam mais bateria e esquentam mais o console.
 
 ## Estado do port
 
-| Área | Estado (testes no Switch, release v1.0.2) |
+| Área | Estado (testes no Switch, releases v1.0.2 e v1.1.0) |
 | --- | --- |
 | Progresso | Capítulo 1 da campanha jogado até o fim, sem travamento (melhor teste até aqui). As partes seguintes ainda não foram testadas. |
 | Desempenho | Resolução dinâmica ligada (incluída na configuração): portátil entre 540 e 720 linhas, TV entre 540 e 1080 (saída 720p portátil / 1080p na TV). No teste recente, gameplay a ~28–30 FPS no portátil com dinâmica ligada (1% low de 15–24 FPS). |
@@ -88,7 +91,7 @@ Valores maiores gastam mais bateria e esquentam mais o console.
 | Save | Salvar e o perfil funcionam, também com o código de rede ligado. |
 | Som | Funciona (jogo e CGs). |
 | Idiomas | Inglês. Chinês simplificado funciona com o arquivo opcional `chinese.dat` (PRESS START e MAIN MENU ficam em inglês). |
-| Online | System Link / Live pelo servidor do Xenia Canary Netplay **não funciona** (nenhuma sala é criada nem encontrada no Switch). |
+| Online | **Experimental**, por System Link: na mesma rede ou pela internet com switch-lan-play. Um jogador no PC (Xenia) entrou na sala do Switch e jogou. Partida entre dois Switches ainda não testada. [Guia com imagens (em inglês)](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
 | Problemas conhecidos | Akrids mortos ficam brancos/prateados. As transições ficam pretas no lugar da animação. Engasgos de compilação de shaders em áreas novas. Limite de memória. |
 
 ## Resolução, clocks e boosts
@@ -148,10 +151,14 @@ Se o projeto for útil, deixe uma estrela no GitHub para acompanhar o repositór
 [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (ReXGlue static recompilation and
 the reNut Direct3D-level renderer on deko3d).
 
-**First release: v1.0.2.** Available at https://github.com/ramonDias07/LP2-nx/releases/tag/v1.0.2. This repository holds
+**Current release: v1.1.0.** Available at https://github.com/ramonDias07/LP2-nx/releases/tag/v1.1.0. This repository holds
 the port's source code (GPL-3.0). The game itself is not included — you need your own dump of the Xbox 360 disc.
 
-**What's in this release:** PGO + LTO build; shader compilation notice with a countdown on the first visit to each area
+**New in v1.1.0:** automatic update check (asks before downloading), experimental online over System Link ([guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md)), the game's own
+brightness setting now works, and fewer pauses for shaders. To update from v1.0.2, replace only `lp2-nx.nro` in
+`switch/lp2-nx/`.
+
+**What's in the port:** PGO + LTO build; shader compilation notice with a countdown on the first visit to each area
 (later visits do not pause); dynamic resolution — handheld 540–720, docked 540–1080 (720p handheld / 1080p docked output);
 optional Simplified Chinese (3DM V1.1 translation plus Noto Sans SC font); port menu (`+` and `−` together) with resolution,
 frame rate cap, MSAA, motion blur, language, controls and clock settings; achievements/names.toml (PortZone).
@@ -159,8 +166,9 @@ frame rate cap, MSAA, motion blur, language, controls and clock settings; achiev
 **Status (Switch tests):** chapter 1 of the campaign was played to the end with no crash in the best test so far; later parts
 are not tested yet. Handheld gameplay at ~28–30 FPS with dynamic resolution on (1% low 15–24 FPS). Saving and the profile
 work, also with the online code on. Audio plays (game and CGs). Chinese (Simplified) works with an optional `chinese.dat`
-(PRESS START and MAIN MENU stay in English). Online (System Link / Live over Xenia Canary Netplay's server) **does not work
-yet** — no room is created or found on the Switch. Known issues: dead Akrids turn white/silver, transitions are black instead
+(PRESS START and MAIN MENU stay in English). Online over System Link is **experimental**: an Xenia player
+joined and played in a room on the Switch, and rooms are found over the internet with switch-lan-play. A full match between
+two Switches is not tested yet. Known issues: dead Akrids turn white/silver, transitions are black instead
 of animated, shader compile stutters in new areas, memory limit.
 
 ### ⚡ Want more performance? Use the auto boost
