@@ -98,6 +98,11 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   void DrawTabs(float width);
   void DrawSettingsRows(std::vector<Setting>& rows, bool controls, int player);
   void DrawAchievements();
+  void DrawServers();  // lp2-nx t93: PROFILE > INTERNET SYSTEM LINK: every relay server with its ping and players
+  std::vector<int> ServerOrder() const;  // -1 = OFF, then kRelayServers' indexes, the nearest first
+  void PickServer(int server);
+  bool server_list_ = false;  // the server screen is open over the PROFILE rows
+  int server_sel_ = -1;       // the selected server itself, not its row: the rows move while the pings arrive
   void DrawFooter(float height);
   bool ach_card_ = false;  // lp2-nx (2026-12-10, t88): the Achievements tab shows the selected one's detail card (A opens, B back)
   float FooterHeight(float width) const;

@@ -32,6 +32,7 @@ set(REXKERNEL_SOURCES
     xam/netplay/xlive_api.cpp
     xam/netplay/xsession.cpp
     xam/netplay/upnp.cpp
+    xam/netplay/lan_relay.cpp  # lp2-nx t91: System Link over the internet, no PC
 
     # XBDM subsystem - provides __imp__Xbdm* symbols
     xbdm/xbdm_module.cpp

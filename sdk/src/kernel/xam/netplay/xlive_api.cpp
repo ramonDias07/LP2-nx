@@ -39,6 +39,7 @@
 #include <rex/system/kernel_state.h>
 
 #include "upnp.h"
+#include "lan_relay.h"  // lp2-nx t91
 
 #if defined(__SWITCH__)
 #include <arpa/inet.h>
@@ -283,7 +284,7 @@ std::string SessionRoute(uint64_t session_id) { return TitleRoute() + "sessions/
 
 // fork XLiveAPI::Heartbeat: HEAD on the base address, 2xx/3xx = up.
 bool Heartbeat() {
-  if (REXCVAR_GET(netplay_api_address).empty()) return false;  // lp2-nx LAN mode: no room server
+  if (REXCVAR_GET(netplay_api_address).empty() || RelayWanted()) return false;  // lp2-nx LAN mode: no room server
 #if defined(__SWITCH__)
   CURL* curl = curl_easy_init();
   if (!curl) return false;
@@ -348,6 +349,7 @@ void LoadOrCreateMac() {
 }
 
 uint32_t QueryLocalIp() {
+  if (RelayWanted() && RelayIp()) return RelayIp();  // t91: the address the other players reach
 #if defined(__SWITCH__)
   u32 ip = 0;
   if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip))) {
@@ -411,7 +413,9 @@ void DeleteSessionsByMac() { Delete("DeleteSessions/" + MacToString(g_mac, true)
 // System Link finds a room by broadcast, but the room's QoS data (Lost Planet 2: 53 bytes, without them the room is not
 // listed) went only through the room server. Here the console that has the room answers for them itself, on one UDP port:
 // two Switches on one network need no server and no internet. Xenia does not speak this; with it the server stays the way.
+std::atomic<bool> g_name_changed{false};  // t93: ApplyGamertag
 constexpr uint16_t kLanPort = 37088;
+constexpr uint16_t kLanAskPort = 37089;  // t91: where the relay brings the answer (no socket of the system there)
 constexpr size_t kLanHead = 20;        // "LP2Q", type, 3 zero bytes, title id, session id
 constexpr size_t kLanMaxData = 1200;   // one datagram
 constexpr uint8_t kLanAsk = 1;
@@ -445,11 +449,21 @@ void LanAnswerLoop() {
       std::lock_guard lock(g_state_mutex);
       hosting = g_systemlink_id != 0;
     }
-    if (!hosting) {
-      if (fd >= 0) close(fd);
+    if (g_name_changed.exchange(false) && g_connected.load()) RegisterPlayer();  // t93: may wait for the server
+    static bool relay = false;  // the way `fd` was opened; t93: the menu may change it
+    const bool wanted = RelayWanted();
+    if (!hosting || wanted != relay) {
+      if (relay && fd >= 0) RelayClose(kLanPort);
+      else if (fd >= 0) close(fd);
       fd = -1;
+      relay = wanted;
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
       continue;
+    }
+    if (fd < 0 && relay) {
+      RelayOpen(kLanPort);
+      fd = 0;  // open; no socket of its own
+      NET_LOG("[NET] lan: answering for the room through the relay");
     }
     if (fd < 0) {
       fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -468,9 +482,13 @@ void LanAnswerLoop() {
     }
     sockaddr_in from{};
     socklen_t from_size = sizeof(from);
-    const ssize_t n = recvfrom(fd, in, sizeof(in), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &from_size);
+    uint32_t relay_ip = 0;
+    uint16_t relay_port = 0;
+    const ssize_t n = relay ? RelayReceive(kLanPort, in, sizeof(in), &relay_ip, &relay_port)
+                            : recvfrom(fd, in, sizeof(in), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &from_size);
+    if (relay) from.sin_addr.s_addr = htonl(relay_ip);
     if (n < 0) {
-      if (errno != EAGAIN && errno != EWOULDBLOCK) {  // the console slept, the network changed: open it again
+      if (!relay && errno != EAGAIN && errno != EWOULDBLOCK) {  // the console slept, the network changed: open it again
         close(fd);
         fd = -1;
       }
@@ -489,7 +507,9 @@ void LanAnswerLoop() {
       std::memcpy(out.data() + kLanHead, it->second.data(), it->second.size());
     }
     LanHead(out.data(), kLanAnswer, session_id);
-    const ssize_t sent = sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr*>(&from), from_size);
+    const ssize_t sent =
+        relay ? (RelaySend(kLanPort, relay_ip, relay_port, out.data(), out.size()) ? ssize_t(out.size()) : -1)
+              : sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr*>(&from), from_size);
     if (logged++ < 40)
       NET_LOG("[NET] lan: room {:016X} asked by {}: {} bytes sent", session_id, IpToString(ntohl(from.sin_addr.s_addr)),
               static_cast<int>(sent));
@@ -500,7 +520,7 @@ void LanAnswerLoop() {
 void DoInit() {
   g_initializing = true;
   std::string address = REXCVAR_GET(netplay_api_address);
-  if (address.empty()) address = "http://0.0.0.0";  // lp2-nx LAN mode: never asked (Heartbeat refuses it)
+  if (address.empty()) address = "http://0.0.0.0";  // lp2-nx LAN mode: never asked (Heartbeat refuses it, with a relay too)
   // t84: no scheme: a LAN server (host:port) is plain HTTP, a bare name is HTTPS (the public server answers http
   // with a redirect, which these requests do not follow)
   if (address.find("://") == std::string::npos)
@@ -512,6 +532,7 @@ void DoInit() {
   curl_global_init(CURL_GLOBAL_DEFAULT);
 #endif
   LoadOrCreateMac();
+  if (RelayWanted()) RelayStart(g_mac);
   g_local_ip = QueryLocalIp();
 #if defined(__SWITCH__)
   static std::thread* lan = new std::thread(LanAnswerLoop);  // lp2-nx t88: kept for the life of the process
@@ -528,7 +549,7 @@ void DoInit() {
   } else {
     g_online_ip = g_local_ip.load();
   }
-  if (!REXCVAR_GET(netplay_api_address).empty())  // lp2-nx: no router forwarding in the LAN mode
+  if (!REXCVAR_GET(netplay_api_address).empty() && !RelayWanted())  // lp2-nx: no router forwarding in the LAN mode
     UpnpStart();  // t84: router forwarding for hosting over the internet
   g_initializing = false;
   REXKRNL_INFO("[NET] netplay {} at {} (sockets {}, local {}, online {}, mac {}, machine {:016X})",
@@ -644,10 +665,32 @@ uint64_t MachineIdFromMac(uint64_t mac) { return 0xFA00000000000000ull | (mac & 
 uint32_t OnlineIp() { return g_online_ip; }
 uint32_t LocalIp() { return g_local_ip; }
 
+// lp2-nx t93: the menu's new server, at once. The game asks this console's address again before each room.
+void ApplyRelay(const std::string& address) {
+  RelaySet(address);
+  if (!Enabled() || !g_mac) return;  // ONLINE off, or DoInit has not run: it takes the choice itself
+  if (RelayWanted()) {
+    RelayStart(g_mac);
+    g_connected = false;  // no room server while a relay is on; without one TryReconnect finds it again
+  }
+  const uint32_t ip = QueryLocalIp();
+  g_local_ip = ip;
+  if (!g_connected.load()) g_online_ip = ip;
+}
+
+// lp2-nx t93: the menu's new name, at once: the game reads it again as it goes online.
+void ApplyGamertag(const std::string& tag) {
+  auto* ks = REX_KERNEL_STATE();
+  if (!ks || !ks->user_profile()) return;
+  ks->user_profile()->set_name(tag == "User" ? DefaultGamertag() : tag);
+  g_name_changed = true;  // the room server's copy of the name: LanAnswerLoop sends it
+}
+
 // lp2-nx (2026-12-23, teste88): the address a broadcast has to go to. Horizon's network stack (FreeBSD's) sends
 // 255.255.255.255 by the default route, to the router alone: the game's System Link search returned 22 bytes sent and a
 // listener on the same LAN got nothing. The subnet's own broadcast address (ip | ~mask) goes out as a real broadcast.
 uint32_t BroadcastIp() {
+  if (RelayWanted()) return RelayBroadcast();
 #if defined(__SWITCH__)
   u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
   if (R_SUCCEEDED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &dns1, &dns2)) && ip && mask) {
@@ -719,6 +762,38 @@ bool ServerUp() { return g_connected.load(); }
 bool QoSAskLan(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body) {
 #if defined(__SWITCH__)
   if (!ip || ip == kLoopback || ip == kBroadcast) return false;
+  if (RelayWanted()) {  // t91: across the internet, so more time for each question
+    static std::mutex one;
+    std::lock_guard lock(one);
+    uint8_t question[kLanHead];
+    LanHead(question, kLanAsk, session_id);
+    std::vector<uint8_t> answer(kLanHead + kLanMaxData);
+    const auto begin = std::chrono::steady_clock::now();
+    bool got = false;
+    RelayOpen(kLanAskPort);
+    for (int attempt = 0; attempt < 3 && !got; ++attempt) {
+      RelaySend(kLanAskPort, ip, kLanPort, question, sizeof(question));
+      const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+      while (!got && std::chrono::steady_clock::now() < end) {
+        uint32_t src = 0;
+        uint16_t port = 0;
+        uint64_t id = 0;
+        const int n = RelayReceive(kLanAskPort, answer.data(), answer.size(), &src, &port);
+        if (n < 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        } else if (n > int(kLanHead) && src == ip && LanHeadIs(answer.data(), size_t(n), kLanAnswer, &id) &&
+                   id == session_id) {
+          body->assign(answer.begin() + kLanHead, answer.begin() + n);
+          got = true;
+        }
+      }
+    }
+    RelayClose(kLanAskPort);
+    NET_LOG("[NET] relay: room {:016X} at {}: {} ({} bytes, {} ms)", session_id, IpToString(ip),
+            got ? "answered" : "no answer", got ? body->size() : 0,
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
+    return got;
+  }
   const int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return false;
   sockaddr_in to{};

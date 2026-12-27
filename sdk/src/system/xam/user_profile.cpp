@@ -37,9 +37,8 @@ REXCVAR_DEFINE_BOOL(pokersmash_profile_save_no_throw, true, "Kernel",
 // lp3-nx t73: the player's gamertag (the quick menu edits it), with Xenia's rule (profile_manager.cc IsGamertagValid):
 // 1 to 15 characters, a letter first, then letters and digits, single spaces between words. Else "User".
 REXCVAR_DEFINE_STRING(user_gamertag, "User", "Kernel",
-                      "Gamertag (1-15 characters: a letter first, then letters, digits and single spaces). Read at "
-                      "start; shown to other players online")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+                      "Gamertag (1-15 characters: a letter first, then letters, digits and single spaces), "
+                      "shown to other players online");
 REXCVAR_DEFINE_BOOL(pokersmash_profile_settings_lock, true, "Kernel",
                     "The profile's settings map and list behind one lock (AddSetting and GetSetting, the only two "
                     "that touch them): XamUserWriteProfileSettings may run on one game thread while another reads a "

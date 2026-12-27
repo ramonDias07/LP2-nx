@@ -5,10 +5,9 @@ game's PowerPC code to ARM64, and drawing uses **reNut**, a Direct3D-level rende
 [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base).
 
 > [!NOTE]
-> **Current release: [v1.1.0](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.1.0).** New: automatic update check (asks
-> before downloading), experimental online over System Link
-> ([guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md)), the game's own
-> brightness setting now works, and fewer pauses for shaders. This repository holds the port's source code (GPL-3.0). The
+> **Current release: [v1.2.0](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.2.0).** New: experimental online over the
+> internet without a PC: pick a server in the port menu and play over System Link
+> ([guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md)). This repository holds the port's source code (GPL-3.0). The
 > game is not included: you need your own dump of the Xbox 360 disc.
 
 [Install](#install) · [Status](#status) · [Report a bug](#reporting-a-bug) · [Credits](#credits-and-references) · [Legal notice](#legal-notice)
@@ -48,21 +47,21 @@ All source projects and their licenses are listed in [THIRD_PARTY_NOTICES.md](TH
 
 ## Install
 
-Download from the [v1.1.0 release](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.1.0):
+Download from the [v1.2.0 release](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.2.0):
 
 | File | Contents |
 | --- | --- |
 | `lp2-nx.nro` | Update only: the same file that is inside the main zip. The game's automatic update downloads this one, and you can also replace it by hand in `switch/lp2-nx/`. New install? Get the zip instead. |
-| `lp2-nx-v1.1.0.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (recommended settings, small log of warnings and errors), `lp2_padrao.toml` (used by RESTORE DEFAULTS), `README.txt` |
+| `lp2-nx-v1.2.0.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (recommended settings, small log of warnings and errors), `lp2_padrao.toml` (used by RESTORE DEFAULTS), `README.txt` |
 | `lp2-nx-chinese-v1.0.2.zip` | `switch/lp2-nx/chinese.dat`: Simplified Chinese text and font. Optional, only for Chinese. |
 | `lp2-nx-installer-v1.0.2b.zip` | Windows installer (`portsetup.exe`), needed for the first install. |
 
-**Updating from v1.0.2:** download `lp2-nx.nro` and replace only that file in `switch/lp2-nx/`. Settings, saves and shaders
-stay as they are. After that, with internet, the game looks for a new version when it starts and asks before downloading.
+**Updating:** from v1.1.0, open the game with internet and accept the update. From v1.0.2 or older, download `lp2-nx.nro`
+and replace only that file in `switch/lp2-nx/`. Settings, saves and shaders stay as they are.
 
 **New install**
 
-1. Copy the `switch` folder from `lp2-nx-v1.1.0.zip` to the root of the SD card (and the one from
+1. Copy the `switch` folder from `lp2-nx-v1.2.0.zip` to the root of the SD card (and the one from
    `lp2-nx-chinese-v1.0.2.zip`, if you want Chinese).
 2. On a Windows 10/11 x64 PC (~25 GB free, 8 GB RAM), run `portsetup.exe` from `lp2-nx-installer-v1.0.2b.zip` with your own
    Xbox 360 disc dump of Lost Planet 2 (no title update). It builds the game files and the shader caches. The steps are in
@@ -96,7 +95,7 @@ Set `log_level = "info"` in `lp2.toml`, reproduce the bug and open an
 
 ## Status
 
-| Area | Status (tests on the Switch, releases v1.0.2 and v1.1.0) |
+| Area | Status (tests on the Switch, releases v1.0.2 to v1.2.0) |
 | --- | --- |
 | Progress | Chapter 1 of the campaign played to the end with no crash (best test so far). Later parts are not tested yet. |
 | Performance | Dynamic resolution on (in the included settings): handheld between 540 and 720 lines, docked between 540 and 1080 (720p handheld / 1080p docked output). In a recent test, handheld gameplay at ~28–30 FPS with dynamic resolution on (1% low of 15–24 FPS). |
@@ -104,7 +103,7 @@ Set `log_level = "info"` in `lp2.toml`, reproduce the bug and open an
 | Saves | Saving and the profile work, also with the network code on. |
 | Audio | Works (game and CGs). |
 | Languages | English. Simplified Chinese works with the optional `chinese.dat` file (PRESS START and MAIN MENU stay in English). |
-| Online | **Experimental**, over System Link: on the same network, or over the internet with switch-lan-play. A player on PC (Xenia) joined a room on the Switch and played. A full match between two Switches is not tested yet. [Guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
+| Online | **Experimental**, over System Link: on the same network, or over the internet without a PC (port menu, **Profile** tab, **INTERNET SYSTEM LINK**). Finding rooms over the internet works. A player on PC (Xenia) joined a room on the Switch and played. A full match between two Switches is not tested yet. [Guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
 | Achievements | Writes `achievements/names.toml` (PortZone). |
 | Known issues | Dead Akrids turn white/silver. Transitions are black instead of animated. Shader compile stutters in new areas. Memory limit. |
 

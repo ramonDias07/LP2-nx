@@ -27,6 +27,8 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/overlay/achievement_icon_cache.h>
 
+#include "../../sdk/src/kernel/xam/netplay/lan_relay.h"  // lp2-nx t93: the server screen
+#include "../../sdk/src/kernel/xam/netplay/lan_relay_servers.h"
 #include "game_menu_fonts.h"
 #include "game_menu_text.h"  // blur-nx (2026-11-18): the menu's text in the Xbox 360's twelve languages
 
@@ -58,6 +60,7 @@ SwitchKeyboardResult ShowSwitchKeyboard(const std::u16string& title, const std::
                                         std::u16string& out_text);
 }  // namespace rex::kernel::xam
 namespace rex::kernel::xam::netplay {
+void ApplyGamertag(const std::string& tag);  // lp2-nx t93: at once
 uint64_t OnlineXuid();  // xlive_api.cpp: this console's online XUID (0009...), made once, kept in the SD
 }  // namespace rex::kernel::xam::netplay
 
@@ -466,6 +469,17 @@ constexpr const char* kXuidKey = "#xuid";  // the PROFILE tab's online XUID line
 constexpr const char* kOnlineKey = "netplay_online";
 constexpr const char* kServerKey = "netplay_api_address";
 constexpr const char* kUpnpKey = "netplay_upnp";
+constexpr const char* kRelayKey = "netplay_lan_relay";  // lp2-nx t91
+// lp2-nx t93: "BRAZIL  host", the port only when it is not the usual one
+std::string ServerHost(const rex::kernel::xam::netplay::RelayServer& server) {
+  std::string host = server.address;
+  if (host.size() > 6 && host.compare(host.size() - 6, 6, ":11451") == 0)
+    host.resize(host.size() - 6);
+  return host;
+}
+std::string ServerLabel(const rex::kernel::xam::netplay::RelayServer& server) {
+  return std::string(server.country) + "  " + ServerHost(server);
+}
 bool IsTextKey(const std::string& k) { return k == kGamertagKey || k == kServerKey; }  // A / touch: the keyboard
 std::string g_gamertag_refused;  // the last name the keyboard gave that Xenia's rule refuses (shown on the row)
 bool GamertagValid(const std::string& t) {
@@ -491,11 +505,10 @@ std::vector<Setting> MakeProfile() {
   if (rex::cvar::GetFlagInfo(kGamertagKey)) {
     Setting x;
     x.label = "GAMERTAG";
-    x.key = kGamertagKey;
-    x.restart = true;
+    x.key = kGamertagKey;  // lp2-nx t93: at once
     x.choices = {Q("User", "User")};  // LoadValues puts the current tag here
-    x.help = "YOUR NAME ONLINE, ON XENIA'S SERVERS AND FOR XENIA PLAYERS: 1 TO 15 CHARACTERS, A LETTER FIRST, THEN "
-             "LETTERS, DIGITS AND SINGLE SPACES. TOUCH THE NAME OR PRESS A: THE SWITCH KEYBOARD. TAKEN AT THE NEXT START. "
+    x.help = "YOUR NAME ONLINE AND FOR XENIA PLAYERS: 1 TO 15 CHARACTERS, A LETTER FIRST, THEN "
+             "LETTERS, DIGITS AND SINGLE SPACES. TOUCH THE NAME OR PRESS A: THE SWITCH KEYBOARD. A ROOM ALREADY OPEN KEEPS THE OLD NAME. "
              "LEFT AS User: User AND 4 DIGITS OF THIS CONSOLE. TWO PLAYERS WITH THE SAME NAME CANNOT JOIN EACH OTHER";
     s.push_back(std::move(x));
   }
@@ -523,6 +536,19 @@ std::vector<Setting> MakeProfile() {
   on_off_row("ONLINE", kOnlineKey, 0,
              "PLAY WITH XENIA AND SWITCH PLAYERS: XBOX LIVE AND SYSTEM LINK IN THE GAME'S MENUS GO TO THE SERVER BELOW. "
              "OFF: NO NETWORK USE AT ALL. TAKEN AT THE NEXT START");
+  if (rex::cvar::GetFlagInfo(kRelayKey)) {  // lp2-nx t91: public switch-lan-play relays that answered on 2026-12-26
+    Setting x;
+    x.label = "INTERNET SYSTEM LINK";
+    x.key = kRelayKey;
+    x.choices = {Q("OFF", "")};  // t93: then every server of lan-play.com's list, in the list's order
+    for (const auto& server : rex::kernel::xam::netplay::kRelayServers)
+      x.choices.push_back(Q(ServerLabel(server), server.address));
+    x.default_choice = 0;
+    x.help = "SYSTEM LINK WITH PLAYERS IN OTHER HOUSES, NO PC NEEDED. A: THE LIST OF SERVERS. EVERYONE PICKS THE SAME "
+             "SERVER, THEN USES SYSTEM LINK IN THE GAME. WHILE ON, XBOX LIVE AND PLAYERS ON YOUR OWN NETWORK ARE NOT REACHED. TAKEN AT "
+             "ONCE: CHANGE IT BEFORE YOU MAKE OR SEARCH FOR A ROOM";
+    s.push_back(std::move(x));
+  }
   if (rex::cvar::GetFlagInfo(kServerKey)) {
     Setting x;
     x.label = "SERVER";
@@ -1140,6 +1166,7 @@ void GameMenuDialog::Open() {
   rex::ui::SetGameInputBlocked(true);
   state_ = State::kOpening;
   ach_card_ = false;  // lp2-nx (2026-12-10, t88): opens on the list
+  server_list_ = false;
   scroll_to_row_ = true;
   REXLOG_INFO("game menu: open");
 }
@@ -1257,6 +1284,15 @@ void GameMenuDialog::Change(Setting& s, int step) {
     return;
   }
   g_restore_confirm = g_restore_done = nullptr;
+  if (s.key == kRelayKey) {  // lp2-nx t93: the server screen
+    server_sel_ = s.value - 1;  // OFF, or an address of the file's own that is not in the list: the first row
+    if (server_sel_ < 0)
+      server_sel_ = -1;
+    server_list_ = true;
+    scroll_to_row_ = true;
+    rex::kernel::xam::netplay::RelayScan();
+    return;
+  }
   if (s.key == kXuidKey)
     return;  // lp3-nx t73: shown only
   if (s.key == kGamertagKey) {  // lp3-nx t73: the keyboard (blocks this frame until it closes)
@@ -1282,9 +1318,10 @@ void GameMenuDialog::Change(Setting& s, int step) {
       return;
     s.choices = {Q(tag, tag)};
     s.value = 0;
-    s.running = -1;  // the * of a value for the next start
     s.dirty = true;
-    REXLOG_INFO("game menu: gamertag \"{}\" (from the next start)", tag);
+    rex::cvar::SetFlagByName(s.key, tag);
+    rex::kernel::xam::netplay::ApplyGamertag(tag);
+    REXLOG_INFO("game menu: gamertag changed");
     return;
   }
   if (s.key == kServerKey) {  // lp3-nx t84: the server address on the keyboard, as the gamertag
@@ -1468,9 +1505,30 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
     const int rows = RowCount();
     int& row = row_[tab_];
     if (tab_ != before_tab)
-      ach_card_ = false;  // lp2-nx (2026-12-10, like LP3 t88): leaving the tab closes the card
+      ach_card_ = server_list_ = false;  // lp2-nx (2026-12-10, like LP3 t88): leaving the tab closes the card
     const bool card = tab_ == kAchievements && ach_card_;  // the card takes Left/Right and B
-    if (rows > 0) {
+    if (server_list_) {  // lp2-nx t93
+      const std::vector<int> order = ServerOrder();
+      const int n = int(order.size());
+      int at = int(std::find(order.begin(), order.end(), server_sel_) - order.begin()) % n;
+      const ImGuiKey confirm = io.ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
+      const ImGuiKey back = io.ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight;
+      const int step = Pressed(ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp, ImGuiKey_UpArrow)         ? n - 1
+                       : Pressed(ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadLStickDown, ImGuiKey_DownArrow) ? 1
+                                                                                                           : 0;
+      if (step) {
+        server_sel_ = order[size_t((at + step) % n)];
+        scroll_to_row_ = true;
+      }
+      if (Pressed(confirm, ImGuiKey_Enter, ImGuiKey_None, false)) {
+        PickServer(server_sel_);
+      } else if (Pressed(back, ImGuiKey_Backspace, ImGuiKey_None, false)) {
+        server_list_ = false;
+        scroll_to_row_ = true;
+      } else if (Pressed(ImGuiKey_GamepadFaceUp, ImGuiKey_GamepadFaceLeft, ImGuiKey_None, false)) {
+        rex::kernel::xam::netplay::RelayScan();
+      }
+    } else if (rows > 0) {
       if (!card && Pressed(ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp, ImGuiKey_UpArrow)) {
         row = (row + rows - 1) % rows;
         scroll_to_row_ = true;
@@ -1489,7 +1547,7 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
         // lp2-nx (2026-12-06, as LP3 2026-12-03): an action row (RESTORE DEFAULTS, FACTORY SETTINGS, the controls'
         // reset) answers A only; Left and Right repeat while held.
         // lp3-nx t73: the GAMERTAG row too (Left/Right held would open the keyboard again as it closes).
-        const bool action = IsAction(s) || IsTextKey(s.key);
+        const bool action = IsAction(s) || IsTextKey(s.key) || s.key == kRelayKey;
         if (!action && Pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft, ImGuiKey_LeftArrow))
           Change(s, -1);
         if ((!action && Pressed(ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight, ImGuiKey_RightArrow)) ||
@@ -1566,6 +1624,8 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       DrawSettingsRows(settings_, false, 0);
     else if (tab_ == kAchievements)
       DrawAchievements();
+    else if (tab_ == kProfile && server_list_)
+      DrawServers();
     else if (tab_ == kProfile)  // lp3-nx t73
       DrawSettingsRows(profile_, false, 0);
     else
@@ -1637,7 +1697,7 @@ void GameMenuDialog::DrawTabs(float width) {
     ImGui::InvisibleButton("##tab", ImVec2(b.x - a.x, b.y - a.y));
     if (ImGui::IsItemClicked() && state_ == State::kOpen && tab_ != i) {
       tab_ = i;
-      ach_card_ = false;  // lp2-nx (2026-12-10, t88)
+      ach_card_ = server_list_ = false;  // lp2-nx (2026-12-10, t88)
       scroll_to_row_ = true;
     }
     ImGui::PopID();
@@ -1762,6 +1822,112 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     }
   }
   (void)player;
+}
+
+std::vector<int> GameMenuDialog::ServerOrder() const {
+  namespace net = rex::kernel::xam::netplay;
+  std::vector<std::pair<int, int>> rank;  // what to sort by, the server
+  for (int i = 0; i < net::kRelayServerCount; ++i) {
+    const int ping = net::RelayStatusOf(i).ping;
+    rank.emplace_back(ping >= 0 ? ping : ping == net::RelayStatus::kNotAsked ? 100000 : 200000, i);
+  }
+  std::sort(rank.begin(), rank.end());
+  std::vector<int> order{-1};
+  for (const auto& r : rank)
+    order.push_back(r.second);
+  return order;
+}
+
+void GameMenuDialog::PickServer(int server) {
+  for (Setting& s : profile_) {  // the screen stays: it shows CONNECTED
+    if (s.key != kRelayKey || s.value == server + 1)
+      continue;
+    s.value = server + 1;
+    s.dirty = true;
+    const std::string& address = s.choices[size_t(s.value)].raw;
+    rex::cvar::SetFlagByName(s.key, address);
+    rex::kernel::xam::netplay::ApplyRelay(address);
+    REXLOG_INFO("game menu: internet System Link server \"{}\"", address);
+  }
+}
+
+// lp2-nx t93 (the user: "the whole list as on the site, with the ping beside it, and the person chooses").
+void GameMenuDialog::DrawServers() {
+  namespace net = rex::kernel::xam::netplay;
+  ImDrawList* head = ImGui::GetWindowDrawList();
+  const float width = ImGui::GetContentRegionAvail().x;
+  const float font = ImGui::GetFontSize();
+  const float x_country = width * 0.47f, x_ping = width * 0.70f, x_online = width * 0.84f, x_lp2 = width * 0.95f;
+  auto centred = [&](ImDrawList* dl, float x, float y, ImU32 color, const std::string& t) {
+    dl->AddText(g_text_font, g_text_size, ImVec2(x - TextSize(t.c_str()).x * 0.5f, y + (row_height_ - g_text_size) * 0.5f),
+                color, t.c_str());
+  };
+  const ImVec2 h = ImGui::GetCursorScreenPos();
+  const float hy = h.y + (row_height_ - g_text_size) * 0.5f;
+  const bool scanning = net::RelayScanning();
+  head->AddText(g_text_font, g_text_size, ImVec2(h.x + font, hy), U32(kAccent), scanning ? "SERVER (CHECKING...)" : "SERVER");
+  head->AddText(g_text_font, g_text_size, ImVec2(h.x + x_country, hy), U32(kAccent), "COUNTRY");
+  centred(head, h.x + x_ping, h.y, U32(kAccent), "PING");
+  centred(head, h.x + x_online, h.y, U32(kAccent), "ALL GAMES");
+  centred(head, h.x + x_lp2, h.y, U32(kAccent), "LP2");
+  ImGui::Dummy(ImVec2(width, row_height_));
+
+  int chosen = -1;
+  for (const Setting& s : profile_)
+    if (s.key == kRelayKey)
+      chosen = s.value - 1;  // -2: an address that is not in the list
+  ImGui::BeginChild("##servers", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const std::vector<int> order = ServerOrder();
+  int touched = -2;
+  for (size_t i = 0; i < order.size(); ++i) {
+    const int server = order[i];
+    const bool sel = server == server_sel_;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(server + 1);
+    ImGui::InvisibleButton("##server", ImVec2(width, row_height_));
+    if (ImGui::IsItemClicked() && state_ == State::kOpen)
+      touched = server;
+    ImGui::PopID();
+    if (sel && scroll_to_row_) {
+      const int visible = std::max(1, int(ImGui::GetWindowHeight() / row_height_ + 0.01f));
+      const int first = std::clamp(int(i) - visible / 2, 0, std::max(0, int(order.size()) - visible));
+      ImGui::SetScrollY(float(first) * row_height_);
+      scroll_to_row_ = false;
+    }
+    if (!ImGui::IsRectVisible(p, ImVec2(p.x + width, p.y + row_height_)))
+      continue;
+    const ImVec2 a(p.x, p.y + 2.0f), b(p.x + width, p.y + row_height_ - 2.0f);
+    if (sel) {
+      dl->AddRectFilled(a, b, U32(kAccentDark), 6.0f);
+      dl->AddRectFilled(a, ImVec2(a.x + 5.0f, b.y), U32(kAccent), 2.0f);
+    }
+    const net::RelayStatus st = net::RelayStatusOf(server);
+    const bool dead = server >= 0 && st.ping == net::RelayStatus::kNoAnswer;
+    const ImU32 color = server == chosen ? U32(kPending) : U32(dead ? kTextDim : kText, dead ? 0.6f : 1.0f);
+    const float ty = p.y + (row_height_ - g_text_size) * 0.5f;
+    std::string name = server < 0 ? std::string("OFF (LOCAL NETWORK)") : ServerHost(net::kRelayServers[server]);
+    if (server == chosen)
+      name += server < 0 ? "  < CHOSEN" : net::RelayConnected() ? "  < CONNECTED" : "  < CONNECTING...";
+    dl->AddText(g_text_font, g_text_size, ImVec2(p.x + font, ty), color, name.c_str());
+    if (server < 0)
+      continue;
+    dl->AddText(g_text_font, g_text_size, ImVec2(p.x + x_country, ty), color, net::kRelayServers[server].country);
+    centred(dl, p.x + x_ping, p.y, st.ping > 200 ? U32(kWarn) : color,
+            st.ping >= 0 ? std::to_string(st.ping) + " ms" : dead ? "NO ANSWER" : "...");
+    if (st.ping < 0)
+      continue;
+    centred(dl, p.x + x_online, p.y, color, st.online < 0 ? std::string("-") : std::to_string(st.online));
+    centred(dl, p.x + x_lp2, p.y, st.lp2 ? U32(kAccent) : color, std::to_string(st.lp2));
+  }
+  ImGui::EndChild();
+  if (touched != -2) {  // the first touch selects, the second one picks
+    if (touched == server_sel_)
+      PickServer(touched);
+    else
+      server_sel_ = touched;
+  }
 }
 
 void GameMenuDialog::DrawAchievements() {
@@ -1981,13 +2147,19 @@ void GameMenuDialog::DrawFooter(float height) {
   const std::string* help = HelpOf(tab_, row_, settings_, controls_, &warning);
   if (tab_ == kProfile && row_[kProfile] >= 0 && row_[kProfile] < int(profile_.size()))  // lp3-nx t73
     help = &profile_[size_t(row_[kProfile])].help;
+  static const std::string kServersHelp =
+      "PICK THE SAME SERVER AS YOUR FRIENDS; A LOWER PING IS BETTER. ALL GAMES: EVERYONE ON THE SERVER. LP2: CONSOLES WITH "
+      "THIS PORT (THIS VERSION OR NEWER) CONNECTED THERE NOW, YOURS TOO. TAKEN AT ONCE: CHANGE IT OUTSIDE A ROOM";
+  if (server_list_)
+    help = &kServersHelp;
   if (help && !help->empty())
     dl->AddText(g_text_font, g_text_size, ImVec2(p.x + font * 0.3f, p.y + font * 0.45f),
                 U32(warning ? kWarn : kTextDim), help->c_str(), nullptr, width - font * 0.6f);
   // The * note and the buttons, at the bottom.
   // lp2-nx (2026-12-10, t88): the Achievements tab's hints say A opens the card; in the card Left/Right and B (English only,
   // as the card's own texts).
-  const std::string keys_text = tab_ != kAchievements ? std::string(kKeysList)
+  const std::string keys_text = server_list_           ? std::string("A: choose   B: back   X/Y: check again   +: close")
+                                : tab_ != kAchievements ? std::string(kKeysList)
                                 : ach_card_           ? std::string("Left/Right: previous/next   B: back   L/R: tabs   +: close")
                                                       : std::string(kKeysScroll) + "   A: details";
   const char* keys = keys_text.c_str();

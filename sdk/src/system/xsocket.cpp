@@ -30,8 +30,12 @@
 
 #include <rex/net/socket.h>
 
+#include <chrono>
+#include <thread>
+
 #include "../kernel/xam/netplay/xlive_api.h"  // lp3-nx netplay
 #include "../kernel/xam/netplay/upnp.h"  // lp3-nx t84
+#include "../kernel/xam/netplay/lan_relay.h"  // lp2-nx t91
 
 // Standard socket types used by Xbox API emulation
 #if REX_PLATFORM_WIN32
@@ -208,6 +212,7 @@ X_STATUS XSocket::Close() {
     return X_STATUS_SUCCESS;
   }
 
+  if (bound_ && type_ == X_SOCK_DGRAM && netplay::Enabled()) netplay::RelayClose(netplay::MapBindPort(bound_port_));
   int ret = rex::net::socket_close(native_handle_);
   if (ret != 0) {
     return X_STATUS_UNSUCCESSFUL;
@@ -345,7 +350,9 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
   bound_ = true;
   bound_port_ = name->sin_port;
   // t84: the router forwards the port, so peers on other networks reach a room hosted here (fork NetDll_bind)
-  if (netplay::Enabled()) netplay::UpnpOpenPort(name->sin_port, port, type_ == X_SOCK_STREAM);
+  // t92: the mapped port (1001 -> 37001), as every other player. t93: always, the menu may turn the relay on later
+  if (type_ == X_SOCK_DGRAM && netplay::Enabled()) netplay::RelayOpen(port);
+  if (netplay::Enabled() && !netplay::RelayWanted()) netplay::UpnpOpenPort(name->sin_port, port, type_ == X_SOCK_STREAM);
 
   return X_STATUS_SUCCESS;
 }
@@ -499,6 +506,29 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   }
   */
 
+  if (bound_ && type_ == X_SOCK_DGRAM && netplay::RelayWanted()) {  // lp2-nx t91: only the relay's packets
+    for (;;) {
+      uint32_t ip = 0;
+      uint16_t port = 0;
+      const int n = netplay::RelayReceive(netplay::MapBindPort(bound_port_), buf, buf_len, &ip, &port);
+      if (n >= 0) {
+        if (from) {
+          from->sin_family = 2;  // AF_INET
+          from->sin_addr = ip;
+          from->sin_port = netplay::UnmapPort(port);  // the guest's number
+          std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
+        }
+        if (from_len) *from_len = sizeof(XSOCKADDR_IN);
+        return n;
+      }
+      if (nonblocking_) {
+        last_error_ = kWsaEWouldBlock;
+        return -1;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+  }
+
   sockaddr_in nfrom;
   socklen_t nfromlen = sizeof(sockaddr_in);
   const uint32_t host_len = std::min(buf_len, kBounceReceiveMax);  // lp2-nx (teste92): see BounceBuffer
@@ -570,6 +600,14 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
     xnet->SendPacket(this, to, buf, buf_len);
   }
   */
+
+  if (to && type_ == X_SOCK_DGRAM && netplay::RelayWanted()) {  // lp2-nx t91: a lost packet is a UDP loss, not an error
+    const uint32_t ip = to->sin_addr;
+    netplay::RelaySend(bound_ ? netplay::MapBindPort(bound_port_) : uint16_t(0),
+                       ip == netplay::kBroadcast ? netplay::RelayBroadcast() : ip,
+                       netplay::MapConnectPort(to->sin_port), buf, buf_len);
+    return int(buf_len);
+  }
 
   // lp3-nx netplay: host byte order and layout (the old code stored the host-order numbers as they were).
   sockaddr_in nto{};
