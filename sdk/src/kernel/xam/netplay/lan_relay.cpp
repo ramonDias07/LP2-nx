@@ -57,6 +57,7 @@ std::map<uint16_t, std::deque<Packet>> g_ports;
 std::atomic<uint32_t> g_ip{0};
 std::atomic<uint16_t> g_ident{1};
 std::atomic<uint32_t> g_sent{0}, g_received{0};
+std::map<uint64_t, uint32_t> g_flows;  // under g_mutex: packets by way, player and port, for the log
 std::mutex g_choice_mutex;  // g_address
 std::string g_address;      // the chosen server; t93: the menu changes it while the game runs
 std::atomic<uint32_t> g_choice{0};  // counts the changes
@@ -88,6 +89,22 @@ uint32_t Sum(const uint8_t* p, size_t n, uint32_t s = 0) {
 uint16_t Fold(uint32_t s) {
   while (s >> 16) s = (s & 0xFFFF) + (s >> 16);
   return uint16_t(~s);
+}
+
+// t96: the log of a join that fails. The search alone used up "the first 8 packets", so each player and port now has its
+// own count: the first 6 packets are said, then the 8th, 16th, 32nd... The caller holds g_mutex.
+void LogFlow(int way, uint32_t ip, uint16_t port, size_t size) {
+  static constexpr const char* kWays[] = {"from", "to", "NOT sent to", "dropped (port not open) from"};
+  if (!LogEnabled()) return;
+  const uint64_t key = uint64_t(way) << 48 | uint64_t(ip) << 16 | port;
+  auto it = g_flows.find(key);
+  if (it == g_flows.end()) {
+    if (g_flows.size() >= 128) return;
+    it = g_flows.emplace(key, 0).first;
+  }
+  const uint32_t n = ++it->second;
+  if (n <= 6 || !(n & (n - 1)))
+    REXKRNL_INFO("[NET] relay: packet {} {} {}, port {}, {} bytes", n, kWays[way], IpToString(ip), port, size);
 }
 
 // type byte + IPv4 + UDP + data
@@ -131,12 +148,14 @@ void Take(const uint8_t* ip, size_t n) {
   }
   std::lock_guard lock(g_mutex);
   auto it = g_ports.find(Be16(udp + 2));
-  if (it == g_ports.end()) return;  // another game's packet
+  if (it == g_ports.end()) {  // another game's packet, or one before this game opened the port
+    LogFlow(3, src, Be16(udp + 2), length - kUdpHead);
+    return;
+  }
   if (it->second.size() >= kMaxWaiting) it->second.pop_front();
   it->second.push_back({src, Be16(udp), std::vector<uint8_t>(udp + kUdpHead, udp + length)});
-  if (g_received.fetch_add(1) < 8 && LogEnabled())
-    REXKRNL_INFO("[NET] relay: {} bytes from {}:{} to port {}", length - kUdpHead, IpToString(src), Be16(udp),
-                 Be16(udp + 2));
+  g_received.fetch_add(1);
+  LogFlow(0, src, Be16(udp + 2), length - kUdpHead);
 }
 
 #if defined(__SWITCH__)
@@ -294,6 +313,7 @@ void Loop() {
   int fd = -1;
   bool answered = false;
   uint32_t failures = 0;
+  uint32_t said_sent = 0, said_received = 0;  // t96
   Clock::time_point next{}, busy{}, asked{}, heard{};
   for (;;) {
     if (choice != g_choice.load()) {  // the first time, or the menu's new choice: leave the old server
@@ -338,6 +358,11 @@ void Loop() {
     auto now = Clock::now();
     if (now >= next) {  // the server forgets a silent client; the ping comes back and tells that it is there
       next = now + std::chrono::seconds(5);
+      const uint32_t sent = g_sent.load(), received = g_received.load();
+      if ((sent != said_sent || received != said_received) && LogEnabled())
+        REXKRNL_INFO("[NET] relay: last 5 s: {} sent, {} received", sent - said_sent, received - said_received);
+      said_sent = sent;
+      said_received = received;
       asked = now;
       const uint8_t alive = kKeepAlive;
       const uint8_t ping[5] = {kPing, 'L', 'P', '2', '1'};
@@ -455,8 +480,8 @@ bool RelaySend(uint16_t src_port, uint32_t dst_ip, uint16_t dst_port, const uint
   if (g_fd < 0) return false;
   const bool ok = sendto(g_fd, out.data(), out.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&g_server),
                          sizeof(g_server)) == ssize_t(out.size());
-  if (g_sent.fetch_add(1) < 6 && LogEnabled())
-    REXKRNL_INFO("[NET] relay: {} bytes to {}:{} {}", size, IpToString(dst_ip), dst_port, ok ? "sent" : "NOT sent");
+  g_sent.fetch_add(1);
+  LogFlow(ok ? 1 : 2, dst_ip, dst_port, size);
   return ok;
 #else
   (void)src_port, (void)dst_ip, (void)dst_port, (void)data, (void)size;

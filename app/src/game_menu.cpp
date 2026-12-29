@@ -885,6 +885,17 @@ std::vector<Setting> MakeSettings(const std::string& file) {
              "TURN BOTH ON IN A HEAVY PART, PLAY 2-3 MINUTES, THEN SET BOTH BACK TO OFF. LIVE.";
     s.push_back(std::move(x));
   }
+  // lp2-nx t96 (2026-12-28): the log of a bug report without editing lp2.toml. The file is open at "warn" too.
+  if (rex::cvar::GetFlagInfo("log_level")) {
+    Setting x;
+    x.label = "DIAGNOSTIC LOG";
+    x.key = "log_level";
+    x.choices = {Q(kOff, "warn"), Q(kOn, "info")};
+    x.default_choice = 0;
+    x.help = "FOR BUG REPORTS: TURN IT ON, REPEAT THE PROBLEM, CLOSE THE GAME AND SEND THE NEWEST FILE OF THE LOGS FOLDER "
+             "(IT HAS YOUR GAMERTAG AND CONSOLE IDS: SEND IT IN PRIVATE). THEN SET IT BACK TO OFF. LIVE.";
+    s.push_back(std::move(x));
+  }
   // lp2-nx (2026-12-24): the update at the start (lp2_update.cpp). English only, as the rows around.
   if (rex::cvar::GetFlagInfo("lp2_update_check")) {
     Setting x;

@@ -1143,7 +1143,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
         AUTHOR "Author: Houndbr - Base by ChanseyIsTheBest - renut_nx_ultimate_base"
-        VERSION "1.2.0"
+        VERSION "1.2.1"
         ${RENUT_ICON_ARG})
 endif()
 

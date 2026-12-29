@@ -37,6 +37,10 @@ REXCVAR_DEFINE_BOOL(lp2_update_check, true, "LP2",
 REXCVAR_DEFINE_STRING(lp2_update_url, "", "LP2",
                       "For tests: the address asked instead of GitHub's latest release (the same JSON); empty: GitHub");
 
+namespace rex::cvar {
+std::string ConfigFileError(const std::string& path);  // cvar.cpp
+}
+
 namespace lp2::update {
 namespace {
 std::string g_notes;    // what happened, one line each, for LogStart
@@ -756,6 +760,19 @@ extern "C" bool RexAppUpdateAtStart(int argc, char** argv) {
     if (Recover(nro, &screen)) {
       screen.Close();
       Leave(CanRestart());
+    }
+  }
+  // t96 (2026-12-28): a key written twice made the whole lp2.toml ignored, and the player saw only the defaults.
+  if (const std::string error = rex::cvar::ConfigFileError(nro.substr(0, slash + 1) + "lp2.toml"); !error.empty()) {
+    Note("lp2.toml not valid: %s", error.c_str());
+    Screen screen;
+    if (screen.Open()) {
+      const std::vector<std::string> lines = screen.Wrap(
+          error + "\n \nEach setting may be in the file only once. Close the game, fix that line and open it again.", 10);
+      while (appletMainLoop() && !(screen.Pressed() & HidNpadButton_A))
+        screen.Draw("There is an error in lp2.toml", "None of your settings are in use", -1, "A: play with the default settings",
+                    &lines);
+      screen.Close();
     }
   }
   if (TurnedOff(nro.substr(0, slash + 1))) return false;

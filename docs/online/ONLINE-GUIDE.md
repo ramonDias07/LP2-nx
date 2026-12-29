@@ -61,6 +61,7 @@ Set **INTERNET SYSTEM LINK** to **OFF (LOCAL NETWORK)** on both consoles.
 | No room in the list | Same server on both consoles, both CONNECTED? Room at Episode 1 and the lowest Chapter? |
 | "Could not connect" | The two gamertags are the same. Change one |
 | Every server says NO ANSWER | Check the Switch's internet. IP and DNS should be on Automatic |
+| "Connection lost" when you join | Being investigated. Try a server with a low ping for both. To help: turn on **DIAGNOSTIC LOG** (Settings) on both consoles, try once and send me the newest file of `switch/lp2-nx/logs/` from each, in private |
 | The match is slow or drops | Try another server with a lower ping for both |
 
 The servers are public and run by volunteers of the [switch-lan-play](https://github.com/spacemeowx2/switch-lan-play) community, who can see your internet address and the game's traffic.

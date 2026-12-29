@@ -60,6 +60,11 @@ inline constexpr RelayServer kRelayServers[] = {
     {"asypost.kmdns.net:11452", "CHINA"},
     {"lanplay.verdandi.icu:11451", "CHINA"},
     {"ns.ix.tc:11451", "CHINA"},
+    // 2026-12-28: nodes near the players in China (github.com/SEc-123/Roomcircuit_lanywhere-selfhost, REGIONS.md)
+    {"gugu.mulaosi.cn:11451", "CHINA"},
+    {"47.102.121.212:11451", "CHINA"},
+    {"srv.jaxlewis.top:11451", "CHINA"},
+    {"olunira.fun:11451", "CHINA"},
     {"animal--crossing.tk:11452", "FRANCE"},
     {"badswitchlanplay.ml:11451", "FRANCE"},
     {"lanplay.reboot.ms:11451", "FRANCE"},
