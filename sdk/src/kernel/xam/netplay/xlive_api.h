@@ -68,6 +68,7 @@ constexpr uint32_t kLoopback = 0x7F000001;
 constexpr uint32_t kBroadcast = 0xFFFFFFFF;
 
 uint64_t MacUint64();                          // 48-bit, locally administered, persisted
+uint64_t OfflineXuid();                        // lp2 t97: B13E + 48 bits of this console
 uint64_t OnlineXuid();                         // t73: 0009 + 31 random bits, one per console, persisted
 void MacBytes(uint8_t out[6]);                 // abEnet order
 uint64_t MachineIdFromMac(uint64_t mac);       // 0xFA00000000000000 | mac (fork GetMachineId)

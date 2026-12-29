@@ -82,6 +82,8 @@ void Confirm() {
 #include "../../sdk/thirdparty/imgui/imstb_truetype.h"
 #pragma GCC diagnostic pop
 
+extern "C" void RexSwitchPerfPresentQuiesce(NWindow* nw);  // sdk/src/ui/switch_perf.cpp
+
 #ifndef LP2_BUILD_UNIX
 #define LP2_BUILD_UNIX 0
 #endif
@@ -133,6 +135,10 @@ class Screen {
 
   void Close() {
     if (!open_) return;
+    // t98 (2026-12-29): the present helper (switch_perf.cpp, banjo_async_present) may still be queueing the last picture
+    // and dequeueing the next one. Closed under it (no internet: nothing runs between the last picture and here), its
+    // dequeue fails, and the game's first picture gets that failure: 2359-0001 at the start (teste111).
+    RexSwitchPerfPresentQuiesce(nwindowGetDefault());
     framebufferClose(&fb_);
     plExit();
     NWindow* window = nwindowGetDefault();  // the game sets its own size (1080p docked): none kept from here

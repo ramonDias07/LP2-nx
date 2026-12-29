@@ -211,7 +211,9 @@ bool IsGuest(uint32_t user_index) {
 
 // The profile's XUID with the guest number in bits 54 and 55 (distinct from the profile's and from each other).
 uint64_t GuestXuid(uint32_t user_index) {
-  return REX_KERNEL_STATE()->user_profile()->xuid() ^ (uint64_t(user_index) << 54);
+  // lp2-nx t97: from this console's number with ONLINE on: two consoles with guests had the same ones
+  const uint64_t own = netplay::Enabled() ? netplay::OfflineXuid() : REX_KERNEL_STATE()->user_profile()->xuid();
+  return own ^ (uint64_t(user_index) << 54);
 }
 
 // "Name(1)", as the console names guests; at most 15 characters. ilomilo-nx (xam_guest_profiles): "Player 2".
@@ -422,6 +424,7 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
   // t73: Xenia v6 XamUserGetSigninInfo: flags 0 or ONLINE_XUID_ONLY (1) give the online XUID, OFFLINE_XUID_ONLY (2)
   // alone the profile's. Only with netplay on: off, the XUID stays (the saves use it).
   if (netplay::Enabled() && (flags == 0 || (flags & 1))) info->xuid = netplay::OnlineXuid();
+  else if (netplay::Enabled()) info->xuid = netplay::OfflineXuid();  // lp2-nx t97: one per console, not the profile's
   info->signin_state = FakeLive() ? 2 : user_profile->signin_state();
   if (FakeLive()) info->unk08 = 1;  // XUSER_INFO_FLAG_LIVE_ENABLED (the XUID stays: the saves use it)
   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));

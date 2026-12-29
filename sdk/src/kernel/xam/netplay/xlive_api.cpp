@@ -321,10 +321,75 @@ std::filesystem::path MacFilePath() {
   return "netplay_mac.txt";
 }
 
+// lp2-nx t97: this console's id from the factory, 0 if it does not tell. Never logged, sent or written.
+uint64_t DeviceId() {
+  uint64_t id = 0;
+#if defined(__SWITCH__)
+  if (R_SUCCEEDED(splInitialize())) {
+    if (R_FAILED(splGetConfig(SplConfigItem_DeviceId, &id))) id = 0;
+    splExit();
+  }
+#endif
+  return id;
+}
+
+uint64_t Mix64(uint64_t v) {
+  v ^= v >> 33;
+  v *= 0xFF51AFD7ED558CCDull;
+  v ^= v >> 33;
+  v *= 0xC4CEB9FE1A85EC53ull;
+  return v ^ (v >> 33);
+}
+
+// lp2-nx t97: user_data_root()/netplay_console.txt = 64 random bits + a tag made from them and the console's id. The
+// game's folder copied to a second Switch brings the first one's files along: the tag does not match there, and the
+// second one makes its own MAC and XUIDs (the same MAC is also the same address on a relay server).
+struct Identity {
+  uint64_t seed = 0;     // mixed with the console's id
+  bool own_files = false;  // netplay_mac.txt and netplay_xuid.txt were made on this console
+};
+
+const Identity& ConsoleIdentity() {
+  static const Identity identity = [] {
+    Identity r;
+    auto* ks = REX_KERNEL_STATE();
+    const std::filesystem::path path =
+        ks && ks->emulator() ? ks->emulator()->user_data_root() / "netplay_console.txt" : "netplay_console.txt";
+    const uint64_t device = DeviceId();
+    uint64_t salt = 0;
+    {
+      std::ifstream in(path);
+      std::string s, tag;
+      if (in && (in >> s >> tag) && s.size() == 16 && tag.size() == 16) {
+        salt = ParseHex(s);
+        r.own_files = salt && ParseHex(tag) == Mix64(Mix64(salt ^ device) + 1);
+      }
+    }
+    if (!r.own_files) {
+#if defined(__SWITCH__)
+      randomGet(&salt, sizeof(salt));
+#else
+      std::random_device rd;
+      salt = (uint64_t(rd()) << 32) ^ rd();
+#endif
+      if (!salt) salt = 1;
+      std::error_code ec;
+      std::filesystem::create_directories(path.parent_path(), ec);
+      std::ofstream out(path, std::ios::trunc);
+      if (out) out << Hex(salt, 16, true) << " " << Hex(Mix64(Mix64(salt ^ device) + 1), 16, true) << "\n";
+      NET_LOG("[NET] new player number for this console (console id {}, saved {})", device ? "read" : "NOT read",
+              out ? "yes" : "NO");
+    }
+    r.seed = Mix64(salt ^ device);
+    return r;
+  }();
+  return identity;
+}
+
 // Random locally administered unicast MAC, kept in user_data_root()/netplay_mac.txt.
 void LoadOrCreateMac() {
   const auto path = MacFilePath();
-  {
+  if (ConsoleIdentity().own_files) {  // t97
     std::ifstream in(path);
     std::string s;
     if (in && (in >> s) && s.size() == 12) {
@@ -609,7 +674,7 @@ uint64_t OnlineXuid() {
     auto* ks = REX_KERNEL_STATE();
     const std::filesystem::path path =
         ks && ks->emulator() ? ks->emulator()->user_data_root() / "netplay_xuid.txt" : "netplay_xuid.txt";
-    {
+    if (ConsoleIdentity().own_files) {  // t97
       std::ifstream in(path);
       std::string s;
       if (in && (in >> s) && s.size() == 16) {
@@ -637,6 +702,15 @@ uint64_t OnlineXuid() {
   });
   return xuid;
 }
+// lp2-nx t97: Lost Planet 2 turns away who has the OFFLINE XUID of somebody in the room ("Duplicate user OfflineXUID"),
+// and the profile's is the same on every Switch. The profile's first 16 bits stay (IsSwitchXuid, the guests' bits),
+// the other 48 are this console's. Only for what the game shows the other players: the saves' folder is the profile's.
+uint64_t OfflineXuid() {
+  uint64_t low = ConsoleIdentity().seed & 0xFFFFFFFFFFFFull;
+  if (!low) low = 1;
+  return 0xB13E000000000000ull | low;
+}
+
 // lp2-nx t87: a player who never chose a name was "User" on every console, and Lost Planet 2 refuses a room whose owner
 // has the player's own name ("Could not connect."). "User" + 4 digits made from the console's id: the same at every
 // start, nothing written, and the id cannot be read back from them. "User" if the console does not tell its id.
