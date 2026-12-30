@@ -35,6 +35,7 @@ please support the official versions.
 - **AdrianCassar** for [Xenia Canary Netplay](https://github.com/AdrianCassar/xenia-canary) and the
   [Xenia-WebServices](https://github.com/AdrianCassar/Xenia-WebServices) room server, the base of the network code (the
   same as in LP3-nx).
+- **memeni and a friend** for testing the online between two Switches again and again and sending the logs, until it worked.
 - **3DM** for the Chinese translation of Lost Planet 2 (3DM 潜龙汉化组, PC V1.1), used by the Chinese option, and the
   [Noto Sans SC](https://github.com/notofonts/noto-cjk) font (SIL Open Font License).
 - **Thomas Bernard** for [miniupnpc](https://github.com/miniupnp/miniupnp) (BSD license), used to open the router ports
@@ -104,7 +105,7 @@ public, send it to me in private. English or Portuguese are both fine.
 | Saves | Saving and the profile work, also with the network code on. |
 | Audio | Works (game and CGs). |
 | Languages | English. Simplified Chinese works with the optional `chinese.dat` file (PRESS START and MAIN MENU stay in English). |
-| Online | **Experimental**, over System Link: on the same network, or over the internet without a PC (port menu, **Profile** tab, **INTERNET SYSTEM LINK**). Finding rooms over the internet works. A player on PC (Xenia) joined a room on the Switch and played. Joining a room between two Switches: the cause of the refusal was fixed in v1.2.2 (both consoles need it), a full join is not confirmed yet. [Guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
+| Online | **Experimental**, over System Link: on the same network, or over the internet without a PC (port menu, **Profile** tab, **INTERNET SYSTEM LINK**). Finding rooms over the internet works. A player on PC (Xenia) joined a room on the Switch and played. Two Switches: memeni and a friend played the campaign and a 1v1 match with v1.2.2 (both consoles need it). Thanks to them for testing until it worked! [Guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
 | Achievements | Writes `achievements/names.toml` (PortZone). |
 | Known issues | Some dead Akrids don't show their burnt look, and some can flicker when the camera turns or with the muzzle flash. Transitions are black instead of animated. Shader compile stutters in new areas. Memory limit. |
 

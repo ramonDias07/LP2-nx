@@ -1,9 +1,9 @@
 # Playing Lost Planet 2 online on the Switch (experimental)
 
-The game itself is stable. **Online play is still being tested:** finding rooms over the internet works, but a full match between two Switches is not confirmed yet.
+The game itself is stable. **Online play is still being tested:** with v1.2.2, memeni and a friend played the campaign and a 1v1 match between two Switches. Thanks to them for testing until it worked!
 
 You and your friend each need:
-- a Switch with LP2-nx **v1.2.0 or newer**
+- a Switch with LP2-nx **v1.2.2 or newer**
 - a normal internet connection
 
 **That is all.** From v1.2.0 on you do not need a PC, ldn_mitm, an account or any change in the Switch's internet settings.
