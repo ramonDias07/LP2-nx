@@ -35,7 +35,7 @@ please support the official versions.
 - **AdrianCassar** for [Xenia Canary Netplay](https://github.com/AdrianCassar/xenia-canary) and the
   [Xenia-WebServices](https://github.com/AdrianCassar/Xenia-WebServices) room server, the base of the network code (the
   same as in LP3-nx).
-- **memeni and a friend** for testing the online between two Switches again and again and sending the logs, until it worked.
+- **memeni** for testing and helping since the first release and, together with a friend, for testing the online between two Switches again and again until it worked.
 - **3DM** for the Chinese translation of Lost Planet 2 (3DM 潜龙汉化组, PC V1.1), used by the Chinese option, and the
   [Noto Sans SC](https://github.com/notofonts/noto-cjk) font (SIL Open Font License).
 - **Thomas Bernard** for [miniupnpc](https://github.com/miniupnp/miniupnp) (BSD license), used to open the router ports
