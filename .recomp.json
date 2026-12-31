@@ -1,0 +1,13 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Lost Planet 2",
+  "wikidata": "Q2420689",
+  "system": "Xbox 360",
+  "type": "recomp",
+  "project": "LP2-nx",
+  "status": "released",
+  "targets": [
+    "Switch"
+  ],
+  "toolchain": "ReXGlue"
+}
