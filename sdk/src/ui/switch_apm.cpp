@@ -229,10 +229,14 @@ extern "C" void RexSwitchApmApply(void) {
   ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
   if (R_FAILED(apmGetPerformanceMode(&mode))) {
     std::fprintf(stderr, "[apm] could not read the performance mode; nothing is touched\n");
+    g_done.store(false);  // lp2-nx t101 (2026-12-30, review cpu-core #1): nothing was asked: a later call may
     return;
   }
   if (mode != ApmPerformanceMode_Normal) {
     std::fprintf(stderr, "[apm] the console is docked (mode %d): nothing is requested\n", int(mode));
+    // lp2-nx t101 (2026-12-30, review cpu-core #1): a session started docked kept the request marked as done, so the profile
+    // was never applied after undocking.
+    g_done.store(false);
     return;
   }
 
@@ -244,6 +248,7 @@ extern "C" void RexSwitchApmApply(void) {
     std::fprintf(stderr,
                  "[apm] cannot read the real clocks (clkrst): NOTHING is changed, because without "
                  "checking there is no way to guarantee the memory stays where it is\n");
+    g_done.store(false);  // lp2-nx t101 (2026-12-30, review cpu-core #1): the caller limits how often it asks again
     return;
   }
   // Port 262 (from the Cave ports, 2026-11-23): clocks that read 0 (an emulator's stubbed pcv: Ryujinx answers every
@@ -446,6 +451,17 @@ extern "C" int RexSwitchApmRestore(void) {
 // lp2-nx (2026-11-29, t50, like XMOW 0.1.35d: RexSwitchApmAtivo): 1 while the official GPU boost profile is applied.
 extern "C" int RexSwitchApmActive(void) { return g_applied.load() ? 1 : 0; }
 
+// lp2-nx t101 (2026-12-30, review cpu-core #1): 1 = the last request was carried out (applied, or really rejected: asking
+// again would only poll the clocks for nothing); 0 = nothing was asked of the system yet.
+extern "C" int RexSwitchApmTried(void) { return g_done.load() ? 1 : 0; }
+
+// lp2-nx t101 (2026-12-30, review cpu-core #1): 1 = apm is in the handheld (normal) mode now. RexSwitchDockedEffective can
+// say handheld before apm changes, or because a tool forces it.
+extern "C" int RexSwitchApmHandheld(void) {
+  ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+  return R_SUCCEEDED(apmGetPerformanceMode(&mode)) && mode == ApmPerformanceMode_Normal ? 1 : 0;
+}
+
 // lp2-nx (2026-11-29, t50, like XMOW 0.1.35d: switch_saltynx EnBaseEfectiva): 1 = docked, as the SDK decides it.
 extern "C" int RexSwitchDockedEffective(void) {
   return rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console) ? 1 : 0;
@@ -499,6 +515,8 @@ extern "C" int RexSwitchClkSet(int which, uint32_t hz) {
 #else   // !REX_PLATFORM_SWITCH
 extern "C" int RexSwitchApmRestore(void) { return 1; }
 extern "C" int RexSwitchApmActive(void) { return 0; }
+extern "C" int RexSwitchApmTried(void) { return 1; }
+extern "C" int RexSwitchApmHandheld(void) { return 0; }
 extern "C" int RexSwitchDockedEffective(void) { return 0; }
 extern "C" int RexSwitchClkRead(uint32_t* c, uint32_t* g, uint32_t* e) {
   *c = *g = 0;

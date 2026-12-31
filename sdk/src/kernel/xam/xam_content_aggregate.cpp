@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/cvar.h>
 #include <rex/filesystem/file.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
@@ -20,8 +21,15 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/system/xam/content_device.h>
+#include <rex/system/xam/save_seen.h>  // lp2-nx t103: the online notice's moment
 #include <rex/system/xenumerator.h>
 #include <rex/system/xtypes.h>
+
+// lp2-nx t101 (2026-12-30, review kernel-io #9): the game's 64-bit XUID gets here with its low word only
+// (kernel_u64_args_whole, off at the user's word), so 00000000BABEBABE was listed and no save was ever found.
+REXCVAR_DEFINE_BOOL(xam_aggregate_full_xuid, true, "Kernel",
+                    "XamContentAggregateCreateEnumerator lists the signed-in profile's content when the XUID it is given "
+                    "is the low word of that profile's. false = the cut XUID as it came (no content found), as before");
 
 namespace rex {
 namespace kernel {
@@ -82,6 +90,7 @@ void AddODDContentTest(object_ref<XStaticEnumerator<XCONTENT_AGGREGATE_DATA>> e,
 u32 XamContentAggregateCreateEnumerator_entry(u64 xuid, u32 device_id, u32 content_type, u32 unk3,
                                               mapped_u32 handle_out) {
   REXKRNL_INFO("[save] t50 XamContentAggregateCreateEnumerator xuid {:016X} device {:08X} type {:08X}", xuid, device_id, content_type);
+  rex::system::xam::g_save_list_asked.fetch_add(1, std::memory_order_relaxed);  // lp2-nx t103 (save_seen.h)
   assert_not_null(handle_out);
 
   auto device_info = device_id == 0 ? nullptr : GetDummyDeviceInfo(device_id);
@@ -103,6 +112,14 @@ u32 XamContentAggregateCreateEnumerator_entry(u64 xuid, u32 device_id, u32 conte
 
   uint64_t userxuid = REX_KERNEL_STATE()->user_profile()->xuid();
 
+  // lp2-nx t101 (review kernel-io #9): the profile's own XUID, whole, when only its low word came.
+  uint64_t list_xuid = xuid;
+  if (REXCVAR_GET(xam_aggregate_full_xuid) && list_xuid != userxuid && list_xuid == (userxuid & 0xFFFFFFFFull)) {
+    list_xuid = userxuid;
+    REXKRNL_INFO("[save] XamContentAggregateCreateEnumerator: xuid {:016X} taken as the profile's {:016X}",
+                 uint64_t(xuid), list_xuid);
+  }
+
   if (!device_info || device_info->device_type == DeviceType::HDD) {
     // Fetch any alternate title IDs defined in the XEX header
     // (used by games to load saves from other titles, etc)
@@ -116,7 +133,7 @@ u32 XamContentAggregateCreateEnumerator_entry(u64 xuid, u32 device_id, u32 conte
     for (auto& title_id : title_ids) {
       // Get user-specific content
       auto content_datas = REX_KERNEL_STATE()->content_manager()->ListContent(
-          static_cast<uint32_t>(DummyDeviceId::HDD), xuid, content_type_enum, title_id);
+          static_cast<uint32_t>(DummyDeviceId::HDD), list_xuid, content_type_enum, title_id);
       for (const auto& content_data : content_datas) {
         auto item = e->AppendItem();
         assert_not_null(item);

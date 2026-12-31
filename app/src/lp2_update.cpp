@@ -13,11 +13,20 @@
 // release's sha256, the NRO magic) and only then the names change: <nro> -> <nro>.previous, .new -> <nro>. Then A
 // opens the new version. A failure at any point keeps the NRO in use and the game starts. No personal data is sent.
 //
-// Recovery: <nro>.pending is written with the new version and removed by the game's first frames (Confirm). A new version
-// that was started twice without getting there gives its place back to <nro>.previous at the third start, and its
-// release is not installed again (<nro>.refused holds its sha256).
+// Recovery: <nro>.pending is written with the new version and removed by the game's first frames (Confirm). When a new
+// version was started twice without getting there, the third start asks: A gives its place back to <nro>.previous, and its
+// release is not installed again (<nro>.refused holds its sha256); B tries it again.
+// lp2-nx t101 (2026-12-30, review net-update #3, #5): .pending is "<starts> <sha256> <size>" of the file installed. A NRO
+// in place that is not that file (copied by hand, or the swap never happened) is never moved nor deleted.
+// The swap, with what each state gives if the power goes there:
+//   .pending written                      the old version is in place: not the file in .pending, which is dropped
+//   lp2-nx.nro -> lp2-nx-before-update.nro  no lp2-nx.nro, but this one is in the homebrew menu; opened, it takes its name
+//                                         back (Repair)
+//   .new -> lp2-nx.nro                    the new version starts and renames the old one to .previous (Recover)
+//   lp2-nx-before-update.nro -> .previous   done
 #include "lp2_update.h"
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -25,7 +34,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -35,10 +47,14 @@
 REXCVAR_DEFINE_BOOL(lp2_update_check, true, "LP2",
                     "At the start, with internet, downloads and installs the newest lp2-nx.nro of the port's GitHub releases");
 REXCVAR_DEFINE_STRING(lp2_update_url, "", "LP2",
-                      "For tests: the address asked instead of GitHub's latest release (the same JSON); empty: GitHub");
+                      "For tests: the address asked instead of GitHub's latest release (the same JSON); empty: GitHub. "
+                      "Only in a build made with LP2_UPDATE_TEST_URL=1; a release ignores it");
 
 namespace rex::cvar {
 std::string ConfigFileError(const std::string& path);  // cvar.cpp
+}
+namespace blur {
+void RecoverConfigFile(const std::filesystem::path& path);  // game_menu.cpp (its header's types clash with switch.h)
 }
 
 namespace lp2::update {
@@ -70,10 +86,13 @@ void Confirm() {
 #if REX_PLATFORM_SWITCH
 
 #include <curl/curl.h>
+#include <netdb.h>
 #include <nlohmann/json.hpp>
 #include <switch.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -88,6 +107,12 @@ extern "C" void RexSwitchPerfPresentQuiesce(NWindow* nw);  // sdk/src/ui/switch_
 #define LP2_BUILD_UNIX 0
 #endif
 
+// lp2-nx t101 (2026-12-30, review net-update #9): 1 = lp2_update_url in lp2.toml is used. Test builds only: the address
+// also gives the hash, so whoever sets it chooses the program that is installed.
+#ifndef LP2_UPDATE_TEST_URL
+#define LP2_UPDATE_TEST_URL 0
+#endif
+
 extern "C" u32 __nx_applet_exit_mode;
 extern "C" NX_NORETURN void __libnx_exit(int rc);
 
@@ -97,6 +122,7 @@ namespace {
 constexpr const char* kApi = "https://api.github.com/repos/ramonDias07/LP2-nx/releases/latest";
 constexpr const char* kAsset = "lp2-nx.nro";
 constexpr const char* kAgent = "lp2-nx-updater";
+constexpr const char* kSwapTail = "-before-update.nro";  // t101: the old version's name during the swap (see the top)
 
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -292,7 +318,14 @@ size_t ToString(char* data, size_t size, size_t count, void* user) {
   return size * count;
 }
 
+std::string g_api = kApi;
+
 void CommonOptions(CURL* curl, const std::string& url, char* errbuf) {
+  // lp2-nx t101 (2026-12-30, review net-update #9): HTTPS only, redirects too (curl also follows one to plain HTTP).
+  // Plain HTTP only when a test build's own address is http://.
+  const long allowed = g_api.rfind("http://", 0) == 0 ? long(CURLPROTO_HTTP | CURLPROTO_HTTPS) : long(CURLPROTO_HTTPS);
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS, allowed);
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, allowed);
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -303,7 +336,6 @@ void CommonOptions(CURL* curl, const std::string& url, char* errbuf) {
 
 // GET into a string; range: "0-127" or null. The HTTP status, 0 on a transfer error. A few seconds at most: the player
 // is waiting for the game.
-std::string g_api = kApi;
 Screen* g_looking = nullptr;  // drawn while the answer is waited for; B leaves
 bool g_left = false;
 
@@ -315,6 +347,46 @@ bool Looking() {
 }
 
 int LookingWhile(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) { return Looking() ? 0 : 1; }
+
+// lp2-nx t101 (2026-12-30, review net-update #8): this curl looks the server's name up inside its own call, where neither
+// its time limits nor Looking work: Wi-Fi with no working DNS froze the screen and its B button. The name is asked first on
+// a thread of its own, 5 s at most, and curl only goes on when there is an answer (the system keeps it). The thread always
+// ends before this returns (no thread of ours may be left when the program is replaced); B or the limit cancels its question.
+bool HostFound(const std::string& url) {
+  const size_t scheme = url.find("://"), from = scheme == std::string::npos ? 0 : scheme + 3;
+  const std::string host = url.substr(from, url.find_first_of(":/", from) - from);
+  std::atomic<u32> handle{0};
+  std::atomic<int> answer{-1};  // -1: not yet
+  std::thread asker;
+  const int64_t start = NowMs();
+  try {
+    asker = std::thread([&host, &handle, &answer] {
+      handle = resolverGetCancelHandle();  // of this thread's next question
+      addrinfo hints{}, *list = nullptr;
+      hints.ai_family = AF_INET;
+      hints.ai_socktype = SOCK_STREAM;
+      const bool ok = getaddrinfo(host.c_str(), nullptr, &hints, &list) == 0 && list;
+      if (list) freeaddrinfo(list);
+      answer = ok ? 1 : 0;
+    });
+  } catch (const std::system_error&) {
+    Note("name lookup: no thread for it; curl asks by itself");
+    return true;
+  }
+  int64_t cancelled = 0;
+  while (answer.load() < 0) {
+    const bool wait = Looking() && NowMs() - start < 5000;
+    if (!wait && handle.load() && NowMs() - cancelled > 100) {
+      resolverCancel(handle.load());
+      cancelled = NowMs();
+    }
+    svcSleepThread(10000000);
+  }
+  asker.join();
+  Note("name lookup: %s after %lld ms%s", answer.load() == 1 ? "found" : "NOT found", (long long)(NowMs() - start),
+       cancelled ? " (cancelled)" : "");
+  return answer.load() == 1;
+}
 
 long Get(const std::string& url, const char* range, std::string* body) {
   CURL* curl = curl_easy_init();
@@ -367,6 +439,24 @@ bool FileModuleId(const std::string& path, uint8_t (&id)[32]) {
   return ModuleId(head, n, id);
 }
 
+// The sha256 of a file as the card gives it back, in hexadecimal; empty: it cannot be read.
+std::string FileSha256(const std::string& path) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return {};
+  std::vector<char> buffer(1u << 20);
+  Sha256Context sha;
+  sha256ContextCreate(&sha);
+  while (const size_t n = std::fread(buffer.data(), 1, buffer.size(), f)) sha256ContextUpdate(&sha, buffer.data(), n);
+  const bool ok = !std::ferror(f);
+  std::fclose(f);
+  if (!ok) return {};
+  uint8_t hash[SHA256_HASH_SIZE];
+  sha256ContextGetHash(&sha, hash);
+  char hex[SHA256_HASH_SIZE * 2 + 1];
+  for (int i = 0; i < SHA256_HASH_SIZE; ++i) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
+  return hex;
+}
+
 std::string ReadSmall(const std::string& path) {
   char text[128] = {};
   if (FILE* f = std::fopen(path.c_str(), "rb")) {
@@ -380,9 +470,35 @@ std::string ReadSmall(const std::string& path) {
 bool WriteSmall(const std::string& path, const std::string& text) {
   FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) return false;
-  const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+  const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
+  fsync(fileno(f));  // t101: on the card before the step that counts on it
   return std::fclose(f) == 0 && ok;
 }
+
+// lp2-nx t101 (2026-12-30, review net-update #3): <nro>.pending. v1.2.2 and before wrote no size (0 here).
+struct Pending {
+  int starts = 0;
+  std::string sha256;  // empty: not a hash
+  uint64_t size = 0;
+};
+
+bool ReadPending(const std::string& path, Pending* out) {
+  const std::string text = ReadSmall(path);
+  if (text.empty()) return false;
+  char hex[SHA256_HASH_SIZE * 2 + 1] = {};
+  unsigned long long size = 0;
+  std::sscanf(text.c_str() + 1, " %64[0-9a-f] %llu", hex, &size);
+  out->starts = text[0] >= '0' && text[0] <= '9' ? text[0] - '0' : 0;
+  if (std::strlen(hex) == SHA256_HASH_SIZE * 2) out->sha256 = hex;
+  out->size = size;
+  return true;
+}
+
+bool WritePending(const std::string& path, int starts, const std::string& sha256, uint64_t size) {
+  return WriteSmall(path, std::to_string(starts) + " " + sha256 + " " + std::to_string(size));
+}
+
+std::string SwapName(const std::string& nro) { return nro.substr(0, nro.size() - 4) + kSwapTail; }
 
 // The release's text (GitHub markdown) as plain lines. A heading or line that says "what's new", "changelog" or
 // "update" starts the part shown; without one, the text from its start.
@@ -438,6 +554,7 @@ enum class Found { kNew, kNothing, kNoAnswer };
 
 Found FindNewer(const std::string& nro, uint64_t own_size, Release* release) {
   std::string body;
+  if (!HostFound(g_api)) return Found::kNoAnswer;
   const long status = Get(g_api, nullptr, &body);
   if (status != 200) {
     if (status) Note("the releases page answered HTTP %ld", status);
@@ -464,6 +581,8 @@ Found FindNewer(const std::string& nro, uint64_t own_size, Release* release) {
     Note("release %s: no %s in it", release->tag.c_str(), kAsset);
     return Found::kNothing;
   }
+  if (release->sha256.empty())  // t101, #9
+    Note("release %s has NO sha256: only the size and the program's mark can be checked", release->tag.c_str());
   if (!release->sha256.empty() && ReadSmall(nro + ".refused") == release->sha256) {
     Note("release %s: it did not start here before: not installed again", release->tag.c_str());
     return Found::kNothing;
@@ -519,7 +638,7 @@ int Progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 
 // Empty: installed. Otherwise why not (the NRO in use stays); "skipped": the player's B.
 std::string Install(const std::string& nro, const Release& release, Screen* screen) {
-  const std::string fresh = nro + ".new", old = nro + ".previous";
+  const std::string fresh = nro + ".new", old = nro + ".previous", swap = SwapName(nro), pending = nro + ".pending";
   struct statvfs vfs {};
   if (statvfs(nro.substr(0, nro.rfind('/') + 1).c_str(), &vfs) == 0 &&
       uint64_t(vfs.f_bavail) * vfs.f_frsize < release.size + (32u << 20))
@@ -547,25 +666,22 @@ std::string Install(const std::string& nro, const Release& release, Screen* scre
     if (rc == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_cleanup(curl);
   }
-  const bool closed = std::fclose(t.file) == 0;
-  uint8_t hash[SHA256_HASH_SIZE], id[32];
-  Sha256Context sha;
-  sha256ContextCreate(&sha);
+  const bool flushed = std::fflush(t.file) == 0;
+  fsync(fileno(t.file));  // t101, #5: all of it on the card before the names change
+  const bool closed = std::fclose(t.file) == 0 && flushed;
+  uint8_t id[32];
+  std::string hex;
   if (rc == CURLE_OK && closed) {  // the file as the card gives it back, not as it came
     screen->Draw("Checking the new version " + release.tag, "", 100, "");
-    if (FILE* f = std::fopen(fresh.c_str(), "rb")) {
-      while (const size_t n = std::fread(buffer.data(), 1, buffer.size(), f)) sha256ContextUpdate(&sha, buffer.data(), n);
-      std::fclose(f);
-    }
+    hex = FileSha256(fresh);
   }
-  sha256ContextGetHash(&sha, hash);
-  char hex[SHA256_HASH_SIZE * 2 + 1];
-  for (int i = 0; i < SHA256_HASH_SIZE; ++i) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
-  Note("download: curl %d %s, HTTP %ld, %llu of %llu bytes, sha256 %s", int(rc), errbuf, status,
-       (unsigned long long)t.written, (unsigned long long)release.size, hex);
+  Note("download: curl %d %s, HTTP %ld, %llu of %llu bytes, sha256 %s (%s)", int(rc), errbuf, status,
+       (unsigned long long)t.written, (unsigned long long)release.size, hex.empty() ? "none" : hex.c_str(),
+       release.sha256.empty() ? "the release gives none to compare" : hex == release.sha256 ? "the release's" : "NOT the release's");
   std::string why;
   if (t.skipped) why = "skipped";
   else if (rc != CURLE_OK || status != 200 || !closed || t.written != release.size) why = "The download did not finish";
+  else if (hex.empty()) why = "The file cannot be read back";
   else if (!release.sha256.empty() && release.sha256 != hex) why = "The file does not match the release";
   else if (!FileModuleId(fresh, id)) why = "The file is not a program";
   if (!why.empty()) {
@@ -573,19 +689,41 @@ std::string Install(const std::string& nro, const Release& release, Screen* scre
     return why;
   }
   screen->Draw("Installing the new version " + release.tag, "Do not turn off the console", 100, "");
-  std::remove(old.c_str());
-  if (std::rename(nro.c_str(), old.c_str()) != 0) {
+  // lp2-nx t101 (2026-12-30, review net-update #5): the recovery's mark first, and the old version keeps a name the
+  // homebrew menu shows until the new one is in place (each step is explained at the top of this file).
+  const std::string before = ReadSmall(pending);  // of a version installed before this one and not confirmed yet
+  const auto unmark = [&] {
+    if (before.empty()) std::remove(pending.c_str());
+    else WriteSmall(pending, before);
+  };
+  if (!WritePending(pending, 0, hex, release.size)) {
+    Note("cannot write the recovery's mark: errno %d", errno);
+    unmark();
+    std::remove(fresh.c_str());
+    return "Cannot write to the card";
+  }
+  std::remove(swap.c_str());  // Recover has put a left one away already
+  if (std::rename(nro.c_str(), swap.c_str()) != 0) {
     Note("cannot rename the NRO in use: errno %d", errno);
+    unmark();
     std::remove(fresh.c_str());
     return "Cannot replace the file";
   }
   if (std::rename(fresh.c_str(), nro.c_str()) != 0) {
     Note("cannot put the new NRO in place: errno %d; the old one goes back", errno);
-    std::rename(old.c_str(), nro.c_str());
-    std::remove(fresh.c_str());
+    // lp2-nx t101 (2026-12-30, diff review a C14): the new file goes only when the old one is back in its place; else nothing
+    // stands under the program's name, and the checked new file is one of the two it can still come from.
+    if (std::rename(swap.c_str(), nro.c_str()) == 0) {
+      unmark();
+      std::remove(fresh.c_str());
+    } else {  // the mark stays: Repair needs it
+      Note("the old NRO cannot go back either: errno %d; it is %s, the new one %s", errno, swap.c_str(), fresh.c_str());
+    }
     return "Cannot replace the file";
   }
-  WriteSmall(nro + ".pending", std::string("0 ") + hex);
+  std::remove(old.c_str());
+  if (std::rename(swap.c_str(), old.c_str()) != 0)
+    Note("the version before stays as %s until the next start: errno %d", swap.c_str(), errno);
   return {};
 }
 
@@ -607,37 +745,100 @@ bool CanRestart() {
   __libnx_exit(0);
 }
 
+// "The previous version is back", until A.
+void SayBack(Screen* screen, const std::string& title) {
+  const bool reopens = CanRestart();
+  if (!screen->Open()) return;
+  while (appletMainLoop() && !(screen->Pressed() & HidNpadButton_A))
+    screen->Draw(title, reopens ? "" : "Open the game again", -1, reopens ? "A: play" : "A: close");
+}
+
+// lp2-nx t101 (2026-12-30, review net-update #5): this program was opened as lp2-nx-before-update.nro. With an update's
+// mark and no lp2-nx.nro, the power went in the middle of the swap: the name goes back. True: open the program again.
+bool Repair(const std::string& self, const std::string& nro, Screen* screen) {
+  struct stat st {};
+  if (stat(nro.c_str(), &st) == 0 || ReadSmall(nro + ".pending").empty()) {
+    Note("opened from the copy of an update: no update from here");
+    return false;
+  }
+  if (std::rename(self.c_str(), nro.c_str()) != 0) {
+    Note("an update was cut, and this version cannot take its name back: errno %d", errno);
+    return false;
+  }
+  std::remove((nro + ".pending").c_str());
+  std::remove((nro + ".new").c_str());
+  SayBack(screen, "The update was interrupted: the version before it is back");
+  return true;
+}
+
 // At every start, before the check. True: the version before is back and the program has to be opened again.
 bool Recover(const std::string& nro, Screen* screen) {
-  const std::string pending = nro + ".pending", old = nro + ".previous";
-  const std::string text = ReadSmall(pending);
-  if (text.empty()) return false;
-  uint8_t id[32];
-  const int starts = text[0] - '0';
-  if (starts < 2 || !FileModuleId(old, id)) {  // counted; the game's first frames remove it
-    std::string next = text;
-    if (starts < 2) next[0] = char(text[0] + 1);
-    WriteSmall(pending, next);
-    g_pending = pending;
-    Note("the new version's start %d", starts + 1);
+  const std::string pending = nro + ".pending", old = nro + ".previous", swap = SwapName(nro);
+  struct stat st {};
+  if (stat(swap.c_str(), &st) == 0) {  // t101, #5: a swap cut after the new version was in place: its last step
+    std::remove(old.c_str());
+    const int rc = std::rename(swap.c_str(), old.c_str());
+    Note("an update's last step was missing: %s", rc == 0 ? "done now" : "it failed again");
+  }
+  Pending p;
+  if (!ReadPending(pending, &p)) return false;
+  if (p.size && stat(nro.c_str(), &st) == 0 && uint64_t(st.st_size) != p.size) {
+    std::remove(pending.c_str());
+    Note("this NRO is not the one the updater installed (another size): it stays, nothing to recover");
     return false;
   }
-  if (text.size() > 2) WriteSmall(nro + ".refused", text.substr(2));
+  g_pending = pending;  // the game's first frames remove it
+  uint8_t id[32];
+  if (p.starts < 2 || !FileModuleId(old, id)) {  // counted
+    if (p.starts < 2) WritePending(pending, p.starts + 1, p.sha256, p.size);
+    Note("the new version's start %d", p.starts + 1);
+    return false;
+  }
+  // lp2-nx t101 (2026-12-30, review net-update #3): proved before anything is moved. A NRO copied by hand over a bad
+  // version was renamed and deleted here without having run once.
+  const bool visible = screen->Open();
+  screen->Draw("Checking the installed version...", "", -1, "");
+  const std::string in_place = FileSha256(nro);
+  if (p.sha256.empty() || in_place != p.sha256) {
+    std::remove(pending.c_str());
+    g_pending.clear();
+    Note("this NRO is not the one the updater installed (sha256 %s): it stays, nothing to recover", in_place.c_str());
+    return false;
+  }
+  // The player is asked: a good version closed twice while it was still loading looks the same as one that does not start,
+  // and it was taken away and never offered again.
+  if (visible) {
+    for (;;) {
+      if (!appletMainLoop()) return false;
+      const uint64_t keys = screen->Pressed();
+      if (keys & HidNpadButton_A) break;
+      if (keys & HidNpadButton_B) {
+        WritePending(pending, 1, p.sha256, p.size);
+        Note("the new version did not get to the game twice: the player tries it again");
+        return false;
+      }
+      screen->Draw("The new version was opened twice without reaching the game", "The previous version is still on the card",
+                   -1, "A: go back to the previous version     B: try the new version again");
+    }
+  }
+  // t101, #5: as in Install, there is always a NRO to open: .previous gets its homebrew menu name first.
   const std::string bad = nro + ".new";
   std::remove(bad.c_str());
-  if (std::rename(nro.c_str(), bad.c_str()) != 0) return false;
-  if (std::rename(old.c_str(), nro.c_str()) != 0) {
-    std::rename(bad.c_str(), nro.c_str());
+  if (std::rename(old.c_str(), swap.c_str()) != 0) return false;
+  if (std::rename(nro.c_str(), bad.c_str()) != 0) {
+    std::rename(swap.c_str(), old.c_str());
     return false;
   }
+  if (std::rename(swap.c_str(), nro.c_str()) != 0) {
+    std::rename(bad.c_str(), nro.c_str());
+    std::rename(swap.c_str(), old.c_str());
+    return false;
+  }
+  WriteSmall(nro + ".refused", p.sha256);
   std::remove(bad.c_str());
   std::remove(pending.c_str());
-  const bool reopens = CanRestart();
-  if (screen->Open()) {
-    while (appletMainLoop() && !(screen->Pressed() & HidNpadButton_A))
-      screen->Draw("The new version did not start: the previous one is back", reopens ? "" : "Open the game again", -1,
-                   reopens ? "A: play" : "A: close");
-  }
+  g_pending.clear();
+  SayBack(screen, "The previous version is back");
   return true;
 }
 
@@ -649,7 +850,14 @@ bool TurnedOff(const std::string& folder) {
   bool off = false;
   while (std::fgets(line, sizeof(line), f)) {
     char value[16] = {}, url[256] = {};
-    if (std::sscanf(line, " lp2_update_url = \"%255[^\"]\"", url) == 1) g_api = url;
+    if (std::sscanf(line, " lp2_update_url = \"%255[^\"]\"", url) == 1) {  // t101, #9: test builds only
+#if LP2_UPDATE_TEST_URL
+      g_api = url;
+      Note("TEST BUILD: updates are asked at %s", url);
+#else
+      Note("lp2_update_url is in lp2.toml: this build ignores it");
+#endif
+    }
     if (std::sscanf(line, " lp2_update_check = %15[a-z]", value) == 1) off = std::strcmp(value, "false") == 0;
   }
   std::fclose(f);
@@ -761,6 +969,15 @@ extern "C" bool RexAppUpdateAtStart(int argc, char** argv) {
     Note("not started from a .nro file: no update");
     return false;
   }
+  const size_t tail = std::strlen(kSwapTail);
+  if (nro.size() > tail && nro.compare(nro.size() - tail, tail, kSwapTail) == 0) {  // t101, #5
+    Screen screen;
+    if (Repair(nro, nro.substr(0, nro.size() - tail) + ".nro", &screen)) {
+      screen.Close();
+      Leave(CanRestart());
+    }
+    return false;
+  }
   {
     Screen screen;
     if (Recover(nro, &screen)) {
@@ -768,6 +985,9 @@ extern "C" bool RexAppUpdateAtStart(int argc, char** argv) {
       Leave(CanRestart());
     }
   }
+  // lp2-nx t101 (2026-12-30, diff review a C10): a settings save cut by a power loss, put back before the file is read here (the
+  // app does it again later, too late for lp2_update_check = false).
+  blur::RecoverConfigFile(nro.substr(0, slash + 1) + "lp2.toml");
   // t96 (2026-12-28): a key written twice made the whole lp2.toml ignored, and the player saw only the defaults.
   if (const std::string error = rex::cvar::ConfigFileError(nro.substr(0, slash + 1) + "lp2.toml"); !error.empty()) {
     Note("lp2.toml not valid: %s", error.c_str());

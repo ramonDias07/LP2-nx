@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #if defined(__SWITCH__)
 #include <poll.h>
 #include <thread>  // lp2-nx t57: the empty select's wait
@@ -49,6 +50,7 @@
 #include <vector>
 
 #include "netplay/xlive_api.h"  // lp3-nx netplay
+#include "netplay/lan_relay.h"  // lp2-nx t101: RelayWanted
 
 #if REX_PLATFORM_WIN32
 // NOTE: must be included last as it expects windows.h to already be included.
@@ -62,6 +64,12 @@
 #endif
 
 REXCVAR_DECLARE(bool, net_offline_sockets);  // system/xsocket.cpp (port 55)
+
+// lp2-nx t101 (2026-12-30, review net-update #2)
+REXCVAR_DEFINE_BOOL(netplay_qos_memory, true, "Kernel",
+                    "lp2-nx netplay: a System Link room's data is kept for 1 s and the game's thread does not ask a room that "
+                    "did not answer again for 3 s (the background question still does), nor wait for a room server that is "
+                    "down. false: each question waits for its own answer, as before");
 
 namespace rex {
 namespace kernel {
@@ -585,18 +593,88 @@ void FreeQos(uint32_t qos_address) {
   mem->SystemHeapFree(qos_address);
 }
 
+// lp2-nx t101 (2026-12-30, review net-update #2): Lost Planet 2 asks for each room twice, some 70 ms apart, the first time
+// (0 probes) on its network thread, which waits: 420 ms through a relay, up to 1.2 s for a room that is not there any more.
+// The last answers are kept for a moment, so the second question costs nothing and a silent room is not waited for again.
+struct QosAnswer {
+  std::chrono::steady_clock::time_point at{};
+  uint32_t ip = 0;
+  bool server_up = false;     // the room server was there when this was asked
+  std::vector<uint8_t> body;  // empty: nobody answered
+};
+std::mutex g_qos_answers_mutex;  // g_qos_answers
+std::map<uint64_t, QosAnswer> g_qos_answers;
+std::atomic<uint32_t> g_qos_recalled{0};
+std::atomic<bool> g_qos_server_asked{false};  // AskServerLater's job is in the queue
+
+bool RecallQos(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body) {
+  std::lock_guard<std::mutex> lock(g_qos_answers_mutex);
+  auto it = g_qos_answers.find(session_id);
+  if (it == g_qos_answers.end() || it->second.ip != ip) return false;
+  const QosAnswer& a = it->second;
+  const auto age = std::chrono::steady_clock::now() - a.at;
+  if (age > (a.body.empty() ? std::chrono::seconds(3) : std::chrono::seconds(1))) return false;
+  if (a.body.empty() && !a.server_up && np::ServerUp()) return false;  // the server came back: it may know the room
+  *body = a.body;
+  return true;
+}
+
+void RememberQos(uint32_t ip, uint64_t session_id, bool server_up, const std::vector<uint8_t>& body) {
+  std::lock_guard<std::mutex> lock(g_qos_answers_mutex);
+  if (g_qos_answers.size() >= 64) g_qos_answers.clear();  // anyone on a relay can announce rooms
+  QosAnswer& a = g_qos_answers[session_id];
+  a.at = std::chrono::steady_clock::now();
+  a.ip = ip;
+  a.server_up = server_up;
+  a.body = body;
+}
+
+// A room server that was not there is looked for again (5 to 25 s) by the background worker, once at a time. What it
+// knows of the room is there for the next question.
+void AskServerLater(uint32_t ip, uint64_t session_id) {
+  if (g_qos_server_asked.exchange(true)) return;
+  np::Dispatch([ip, session_id] {
+    std::vector<uint8_t> body;
+    if (np::QoSGet(session_id, &body) == 200 && !body.empty()) RememberQos(ip, session_id, true, body);
+    g_qos_server_asked = false;
+  });
+}
+
 // lp2-nx t88: a room's QoS data: from the server when it is up, from the console that has the room when the server is not
 // there or does not know it; a server that was not up is asked again last. System Link rooms only (ids 00 to 0F).
-long RoomQos(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body) {
+// game_waits: on the game's own thread (0 probes).
+long RoomQos(uint32_t ip, uint64_t session_id, std::vector<uint8_t>* body, bool game_waits) {
   const bool lan = ((session_id >> 56) & 0xF0) == 0;
   const bool up = np::ServerUp();
+  const bool memory = lan && REXCVAR_GET(netplay_qos_memory);  // t101
+  // lp2-nx t101 (2026-12-30, diff review a B3): "nobody answered" only for the question the game waits for. The second one,
+  // on the worker, costs the game nothing and asks again: one lost answer hid a live room for 3 s.
+  if (memory && RecallQos(ip, session_id, body) && (game_waits || !body->empty())) {
+    g_qos_recalled.fetch_add(1);
+    return body->empty() ? 404 : 200;
+  }
+  long code = 0;
   if (!lan || up) {
-    const long code = np::QoSGet(session_id, body);
-    if (!lan || (code == 200 && !body->empty())) return code;
+    code = np::QoSGet(session_id, body);
+    if (!lan) return code;
+    if (code == 200 && !body->empty()) {
+      if (memory) RememberQos(ip, session_id, up, *body);
+      return code;
+    }
     body->clear();
   }
-  if (np::QoSAskLan(ip, session_id, body)) return 200;
-  return up ? 404 : np::QoSGet(session_id, body);
+  if (np::QoSAskLan(ip, session_id, body)) {
+    code = 200;
+  } else if (up) {
+    code = 404;
+  } else if (memory && game_waits) {
+    if (!np::RelayWanted()) AskServerLater(ip, session_id);  // with a relay there is no room server
+    code = 404;
+  } else {
+    code = np::QoSGet(session_id, body);
+  }
+  if (memory) RememberQos(ip, session_id, up, *body);
+  return code;
 }
 
 u32 NetplayQosLookup(u32 num_remote_consoles, u32 addresses_ptrs, u32 session_ids_ptrs, u32 num_gateways, u32 probes_count,
@@ -639,7 +717,7 @@ u32 NetplayQosLookup(u32 num_remote_consoles, u32 addresses_ptrs, u32 session_id
     for (uint32_t i = 0; i < count && !state->cancelled; ++i) {
       XNQOSINFO& info = qos->info[i];
       std::vector<uint8_t> body;
-      const long code = i < session_ids.size() ? RoomQos(ips[i], session_ids[i], &body) : 204;
+      const long code = i < session_ids.size() ? RoomQos(ips[i], session_ids[i], &body, probes == 0) : 204;
       if (code == 200 && !body.empty() && !state->cancelled) {
         const uint16_t len = static_cast<uint16_t>(std::min<size_t>(body.size(), 0xFFFF));
         const uint32_t data_ptr = mem->SystemHeapAlloc(len);
@@ -684,7 +762,14 @@ u32 NetplayQosLookup(u32 num_remote_consoles, u32 addresses_ptrs, u32 session_id
   if (probes) {
     np::Dispatch(run);
   } else {
+    const auto start = std::chrono::steady_clock::now();
     run();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    if (ms > 50 && np::LogEnabled()) {  // t101
+      REXKRNL_INFO("[NET] qos: the game's thread waited {} ms for {} room(s); {} answer(s) from memory so far", ms,
+                   session_ids.size(), g_qos_recalled.load());
+    }
   }
   return X_ERROR_SUCCESS;
 }

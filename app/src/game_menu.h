@@ -47,6 +47,11 @@ namespace blur {
 // The menu's fonts (the console's own shared font at two sizes, on the Switch); from the app's OnConfigureFonts.
 void AddGameMenuFonts(ImFontAtlas* atlas);
 
+// lp2-nx t101 (2026-12-30, review audio-ui #4): puts back the player's lp2.toml when a save of the menu was cut short
+// (power off, a crash) between its two renames, and removes what a finished save left behind. Call it from the app's
+// OnConfigurePaths, before the config is read (or written new); the log says so later (GameMenuDialog's constructor).
+void RecoverConfigFile(const std::filesystem::path& path);
+
 class GameMenuDialog : public rex::ui::ImGuiDialog {
  public:
   // The runtime and the immediate drawer are asked for when drawn: the dialogs are made before the runtime (the

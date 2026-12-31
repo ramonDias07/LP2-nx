@@ -212,8 +212,12 @@ X_STATUS XSocket::Close() {
     return X_STATUS_SUCCESS;
   }
 
+  // lp2-nx t101 (2026-12-30, review net-update #1): the number is given up with the first close. The destructor closes
+  // again, and by then the number may belong to another socket or file (LP2's sockets never get there: they leak).
+  const uint64_t handle = std::exchange(native_handle_, uint64_t(-1));
+  if (handle == uint64_t(-1)) return X_STATUS_SUCCESS;  // closed before, or never opened
   if (bound_ && type_ == X_SOCK_DGRAM && netplay::Enabled()) netplay::RelayClose(netplay::MapBindPort(bound_port_));
-  int ret = rex::net::socket_close(native_handle_);
+  int ret = rex::net::socket_close(static_cast<rex::net::SocketHandle>(handle));
   if (ret != 0) {
     return X_STATUS_UNSUCCESSFUL;
   }

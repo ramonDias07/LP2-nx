@@ -58,6 +58,7 @@ std::atomic<uint32_t> g_ip{0};
 std::atomic<uint16_t> g_ident{1};
 std::atomic<uint32_t> g_sent{0}, g_received{0};
 std::map<uint64_t, uint32_t> g_flows;  // under g_mutex: packets by way, player and port, for the log
+std::map<uint64_t, uint32_t> g_dropped_flows;  // t101: the same for the packets of a port that is not open
 std::mutex g_choice_mutex;  // g_address
 std::string g_address;      // the chosen server; t93: the menu changes it while the game runs
 std::atomic<uint32_t> g_choice{0};  // counts the changes
@@ -97,10 +98,13 @@ void LogFlow(int way, uint32_t ip, uint16_t port, size_t size) {
   static constexpr const char* kWays[] = {"from", "to", "NOT sent to", "dropped (port not open) from"};
   if (!LogEnabled()) return;
   const uint64_t key = uint64_t(way) << 48 | uint64_t(ip) << 16 | port;
-  auto it = g_flows.find(key);
-  if (it == g_flows.end()) {
-    if (g_flows.size() >= 128) return;
-    it = g_flows.emplace(key, 0).first;
+  // lp2-nx t101 (2026-12-30, review net-update #10): other games' packets (9 lines in 10 of teste113) have a small table of
+  // their own: they filled this one, and a new player of this game was never written.
+  auto& flows = way == 3 ? g_dropped_flows : g_flows;
+  auto it = flows.find(key);
+  if (it == flows.end()) {
+    if (flows.size() >= (way == 3 ? 32u : 128u)) return;
+    it = flows.emplace(key, 0).first;
   }
   const uint32_t n = ++it->second;
   if (n <= 6 || !(n & (n - 1)))
@@ -137,7 +141,15 @@ void Take(const uint8_t* ip, size_t n) {
   if (head < kIpHead || total > n || total < head + kUdpHead) return;
   if (ip[9] != 17 || (Be16(ip + 6) & 0x3FFF)) return;  // UDP, not a fragment
   const uint32_t src = Be32(ip + 12), dst = Be32(ip + 16), me = g_ip.load();
-  if (src == me || (src & kMask) != kNet || (dst != me && dst != (kNet | 0xFFFF) && dst != 0xFFFFFFFF)) return;
+  if (src == me || (src & kMask) != kNet || (dst != me && dst != (kNet | 0xFFFF) && dst != 0xFFFFFFFF)) {
+    static std::atomic<bool> said{false};  // t101: 190 x 254 addresses, so this is rare; the two never see each other
+    if (src == me && !said.exchange(true))
+      REXKRNL_WARN("[NET] relay: a packet came with this console's own address: another player may have the same one");
+    return;
+  }
+  // lp2-nx t101 (2026-12-30, review net-update #10): nobody sends from the broadcast address. An answer to it would go to
+  // everybody on the server.
+  if (src == (kNet | 0xFFFF)) return;
   const uint8_t* udp = ip + head;
   const size_t length = Be16(udp + 4);
   if (length < kUdpHead || length > total - head) return;
@@ -225,36 +237,48 @@ int AskOnline(const sockaddr_in& server, const std::string& host) {
   return std::clamp(std::atoi(in.c_str() + at + 9), 0, 99999);
 }
 
-RelayStatus AskServer(int index) {
-  RelayStatus out;
-  out.ping = RelayStatus::kNoAnswer;
-  const std::string address = kRelayServers[index].address;
-  sockaddr_in server{};
-  if (!Resolve(address, &server)) return out;
-  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) return out;
+// lp2-nx t101 (2026-12-30, review net-update #6): each server took a socket and 2 s of one thread, answered or not: 58 s of
+// waiting for the list's 85. Now each thread asks 15 at a time from one socket, and an answer is known by its address and
+// port. The servers' pages (AskOnline) are asked after that, only of the ones that answered.
+constexpr int kScanBatch = 15;
+
+void AskServers(int first, int count) {
+  constexpr int kTries = 4, kEvery = 350;
+  constexpr int kApart = 10;  // ms between one server's first ping and the next one's: not all in one burst
+  struct Asked {
+    bool known = false;  // the name was found
+    sockaddr_in server{};
+    ScanClock::time_point sent[kTries];
+    int tries = 0;
+    std::set<uint32_t> players;
+    RelayStatus out;
+  };
+  std::vector<Asked> asked(static_cast<size_t>(count));
+  bool any = false;
+  for (int i = 0; i < count; ++i) {
+    asked[i].out.ping = RelayStatus::kNoAnswer;
+    asked[i].known = Resolve(kRelayServers[first + i].address, &asked[i].server);
+    any |= asked[i].known;
+  }
+  const int fd = any ? socket(AF_INET, SOCK_DGRAM, 0) : -1;
   // An address of its own for this question (10.13.254.x): the game's connection may be on the same server.
   static std::atomic<uint32_t> turn{0};
   const uint32_t seed = uint32_t(ScanClock::now().time_since_epoch().count() >> 10);
   const uint32_t me = kNet | 254u << 8 | (1 + (seed + turn.fetch_add(1) * 85) % 254);
   const std::vector<uint8_t> who =
       Wrap(me, kWhoPort, kNet | 0xFFFF, kWhoPort, reinterpret_cast<const uint8_t*>(kWho), kWhoSize);
-  auto to_server = [&](const uint8_t* data, size_t size) {
-    sendto(fd, data, size, MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&server), sizeof(server));
-  };
-  constexpr int kTries = 4, kEvery = 350;
-  ScanClock::time_point sent[kTries];
-  std::set<uint32_t> players;
   uint8_t in[2048];
-  int tries = 0;
   const auto start = ScanClock::now();
   // Four pings; the players are asked twice. No answer 1 s after the last ping: the server is not there.
-  while (MsSince(start) < (kTries - 1) * kEvery + 1000) {
-    if (tries < kTries && MsSince(start) >= tries * kEvery) {
-      const uint8_t ping[5] = {kPing, uint8_t(tries), 'L', 'P', '2'};  // some servers send only 4 bytes back
-      sent[tries] = ScanClock::now();
-      to_server(ping, sizeof(ping));
-      if (tries++ < 2) to_server(who.data(), who.size());
+  while (fd >= 0 && MsSince(start) < (kTries - 1) * kEvery + 1000 + (count - 1) * kApart) {
+    for (int i = 0; i < count; ++i) {
+      Asked& a = asked[i];
+      if (!a.known || a.tries >= kTries || MsSince(start) < a.tries * kEvery + i * kApart) continue;
+      const uint8_t ping[5] = {kPing, uint8_t(a.tries), 'L', 'P', '2'};  // some servers send only 4 bytes back
+      a.sent[a.tries] = ScanClock::now();
+      sendto(fd, ping, sizeof(ping), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&a.server), sizeof(a.server));
+      if (a.tries++ < 2)
+        sendto(fd, who.data(), who.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&a.server), sizeof(a.server));
     }
     sockaddr_in from{};
     socklen_t from_size = sizeof(from);
@@ -263,35 +287,47 @@ RelayStatus AskServer(int index) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
       continue;
     }
-    if (from.sin_addr.s_addr != server.sin_addr.s_addr) continue;
-    if (n >= 4 && n <= 5 && in[0] == kPing && in[1] < tries) {
-      const int ms = std::max(1, MsSince(sent[in[1]]));
-      out.ping = out.ping < 0 ? ms : std::min(out.ping, ms);
-    } else if (size_t(n) == 1 + kIpHead + kUdpHead + kWhoSize && in[0] == kIpv4 && in[1] == 0x45 && in[10] == 17 &&
-               Be32(in + 17) == me && Be16(in + 23) == kWhoPort &&
-               !std::memcmp(in + 1 + kIpHead + kUdpHead, kYes, kWhoSize) && players.size() < 999) {
-      players.insert(Be32(in + 13));
+    for (Asked& a : asked) {  // two names of the list may be one server: both take the answer
+      if (!a.known || from.sin_addr.s_addr != a.server.sin_addr.s_addr || from.sin_port != a.server.sin_port) continue;
+      if (n >= 4 && n <= 5 && in[0] == kPing && in[1] < a.tries) {
+        const int ms = std::max(1, MsSince(a.sent[in[1]]));
+        a.out.ping = a.out.ping < 0 ? ms : std::min(a.out.ping, ms);
+      } else if (size_t(n) == 1 + kIpHead + kUdpHead + kWhoSize && in[0] == kIpv4 && in[1] == 0x45 && in[10] == 17 &&
+                 Be32(in + 17) == me && Be16(in + 23) == kWhoPort &&
+                 !std::memcmp(in + 1 + kIpHead + kUdpHead, kYes, kWhoSize) && a.players.size() < 999) {
+        a.players.insert(Be32(in + 13));
+      }
     }
   }
-  out.lp2 = int(players.size());
-  if (out.ping >= 0) {
-    out.online = AskOnline(server, address);
+  if (fd >= 0) close(fd);
+  {
+    std::lock_guard lock(g_scan_mutex);  // the pings show while the pages are asked
+    for (int i = 0; i < count; ++i) {
+      asked[i].out.lp2 = int(asked[i].players.size());
+      g_status[first + i] = asked[i].out;
+    }
+  }
+  for (int i = 0; i < count; ++i) {
+    RelayStatus& out = asked[i].out;
+    if (out.ping < 0) continue;
+    const std::string address = kRelayServers[first + i].address;
+    out.online = AskOnline(asked[i].server, address);
     if (out.online > 0) --out.online;  // this question itself is one of them
     out.online = out.online < 0 ? -1 : std::max(out.online, out.lp2);
+    if (LogEnabled())
+      REXKRNL_INFO("[NET] relay list: {}: {} ms, {} online, {} LP2", address, out.ping, out.online, out.lp2);
+    std::lock_guard lock(g_scan_mutex);
+    g_status[first + i] = out;
   }
-  close(fd);
-  return out;
 }
 
+ScanClock::time_point g_scan_start{};  // written before the round begins, read by its last thread
+
 void ScanOnce() {
-  for (int i; (i = g_scan_next.fetch_add(1)) < kRelayServerCount;) {
-    const RelayStatus s = AskServer(i);
-    if (s.ping >= 0 && LogEnabled())
-      REXKRNL_INFO("[NET] relay list: {}: {} ms, {} online, {} LP2", kRelayServers[i].address, s.ping, s.online, s.lp2);
-    std::lock_guard lock(g_scan_mutex);
-    g_status[i] = s;
-  }
-  g_scan_left.fetch_sub(1);
+  for (int first; (first = g_scan_next.fetch_add(kScanBatch)) < kRelayServerCount;)
+    AskServers(first, std::min(kScanBatch, kRelayServerCount - first));
+  const int ms = MsSince(g_scan_start);  // before the count: at 0 the menu may begin another scan
+  if (g_scan_left.fetch_sub(1) == 1 && LogEnabled()) REXKRNL_INFO("[NET] relay list: all asked in {} ms", ms);
 }
 
 void ScanLoop(uint32_t seen) {
@@ -326,6 +362,8 @@ void Loop() {
         std::lock_guard lock(g_mutex);
         g_fd = -1;
         for (auto& port : g_ports) port.second.clear();
+        g_flows.clear();  // t101: other players there
+        g_dropped_flows.clear();
       }
       if (fd >= 0) close(fd);
       fd = -1;
@@ -509,6 +547,7 @@ void RelayScan() {
     for (RelayStatus& s : g_status) s = {};
   }
   g_scan_next = 0;
+  g_scan_start = ScanClock::now();
   g_scan_left = g_scan_threads;
   ++g_scan_round;
   g_scan_wake.notify_all();

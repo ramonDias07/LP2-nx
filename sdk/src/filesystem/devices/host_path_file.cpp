@@ -13,6 +13,7 @@
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
 #include "startup_trace.h"
+#include "write_notes.h"  // lp2-nx t101
 
 #include <algorithm>
 #include <atomic>
@@ -196,6 +197,19 @@ REXCVAR_DEFINE_INT32(rex_io_ranges_auto_off_mb, 128, "Filesystem",
 REXCVAR_DEFINE_INT32(masseffect_io_ranges_max_mb, 12, "Filesystem",
                      "No entry of the range cache exceeds this many MB.");
 
+// lp2-nx t101 (2026-12-30, review kernel-io #2): a level load asks for 128 KB after 128 KB of the same file, so every second
+// request missed and brought one 256 KB block (10-12 ms on the console; 1.3 MB in one read takes about 20). OFF: the gain
+// is not measured, the 64 MB cache already evicts in play, and the read then runs without g_cache_mutex.
+REXCVAR_DEFINE_INT32(io_cache_readahead_kb, 0, "Filesystem",
+                     "The block cache (masseffect_io_cache_mb) reads this many KB on a miss that follows the file's last "
+                     "read from the SD (1024 = the size to try, 4096 at most), with the cache's lock free during the "
+                     "read. 0 = only the blocks the request needs, the lock held, as before");
+// lp2-nx t101 (2026-12-30, review kernel-io #3): a small read that missed its file's window went to the SD even when the
+// block cache held its bytes.
+REXCVAR_DEFINE_BOOL(io_window_asks_cache, true, "Filesystem",
+                    "A small read outside its file's window is served from the block cache when that holds all of it "
+                    "(same bytes, no SD read). false = the window is filled from the SD, as before");
+
 namespace rex::filesystem {
 
 namespace {
@@ -214,6 +228,7 @@ constexpr size_t kBlockCache = 256 * 1024;
 struct BlockCache {
   std::vector<uint8_t> data;  // may be shorter than kBlockCache at end of file
   uint64_t usage = 0;            // for the LRU
+  bool ahead = false;            // lp2-nx t101: brought by the read-ahead and not asked for yet
 };
 
 std::mutex g_cache_mutex;
@@ -229,6 +244,12 @@ uint64_t g_cache_bytes_disk = 0;
 uint64_t g_cache_evicted = 0;
 uint64_t g_cache_report = 0;
 bool g_cache_no_memory = false;  // turned itself off for lack of RAM: not retried
+// lp2-nx t101 (review kernel-io #2 and #3), all guarded by g_cache_mutex.
+std::unordered_map<uint32_t, uint64_t> g_cache_next;  // file id -> the block after the last one read from the SD
+uint64_t g_cache_ahead_blocks = 0;   // blocks brought before they were asked for
+uint64_t g_cache_ahead_used = 0;     // of those, asked for later
+uint64_t g_cache_ahead_wasted = 0;   // of those, evicted without being asked for
+uint64_t g_cache_window_served = 0;  // small reads served from here instead of filling a window
 
 // Stable id per path, assigned the first time it is opened. With it, the block key cannot
 // collide between files (a 64-bit hash could, and a collision would serve another file's data).
@@ -253,6 +274,7 @@ void PruneCache(size_t limit) {
     const auto old = g_cache_lru.begin();
     const auto it = g_cache.find(old->second);
     if (it != g_cache.end()) {
+      if (it->second.ahead) ++g_cache_ahead_wasted;  // lp2-nx t101
       g_cache_bytes -= it->second.data.size();
       g_cache.erase(it);
       ++g_cache_evicted;
@@ -267,7 +289,7 @@ void PruneCache(size_t limit) {
  * matters has been touched.
  */
 bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_t byte_offset,
-                  size_t* out_bytes_read) {
+                  size_t* out_bytes_read, size_t file_size) {
   const size_t limit = static_cast<size_t>(REXCVAR_GET(masseffect_io_cache_mb)) * 1024u * 1024u;
   const size_t request = buffer.size();
   if (!limit || !request || !id || g_cache_no_memory) {
@@ -280,7 +302,10 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
     return false;
   }
 
-  std::lock_guard lock(g_cache_mutex);
+  // lp2-nx t101 (review kernel-io #2): 0 = no read-ahead and the lock held across the read, as before.
+  const uint64_t ahead_blocks =
+      uint64_t(std::clamp(int(REXCVAR_GET(io_cache_readahead_kb)), 0, 4096)) * 1024u / kBlockCache;
+  std::unique_lock lock(g_cache_mutex);
   size_t copied = 0;
   for (uint64_t b = first; b <= last; ++b) {
     const uint64_t key = (static_cast<uint64_t>(id) << 32) | b;
@@ -290,6 +315,18 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
       uint64_t end = b;
       while (end < last && !g_cache.count((static_cast<uint64_t>(id) << 32) | (end + 1))) {
         ++end;
+      }
+      // lp2-nx t101 (review kernel-io #2): the miss follows the file's last read from the SD: a sequential run, so the
+      // blocks after it come in the same read, up to the file's end, a block already here or a quarter of the cache.
+      if (ahead_blocks && end == last) {
+        const auto next = g_cache_next.find(id);
+        if (next != g_cache_next.end() && next->second == b) {
+          while (end - b + 1 < ahead_blocks && (end + 1) * kBlockCache < file_size &&
+                 (end - b + 2) * kBlockCache <= limit / 4 &&
+                 !g_cache.count((static_cast<uint64_t>(id) << 32) | (end + 1))) {
+            ++end;
+          }
+        }
       }
       const size_t span = static_cast<size_t>(end - b + 1) * kBlockCache;
       size_t read = 0;
@@ -306,12 +343,21 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
          */
         const int32_t chunk_mb = REXCVAR_GET(masseffect_io_chunk_mb);
         const size_t chunk = chunk_mb > 0 ? static_cast<size_t>(chunk_mb) * 1024u * 1024u : span;
+        // lp2-nx t101 (review kernel-io #2): with the read-ahead on, other files' hits do not wait for this read. The
+        // handle is this file's alone (XFile's own lock), and what is in the cache is looked up again after it.
+        if (ahead_blocks) lock.unlock();
         while (read < span) {
           size_t n = 0;
           const size_t requests = std::min(chunk, span - read);
           if (!fh->Read(b * kBlockCache + read, tmp.data() + read, requests, &n)) {
             if (read == 0) {
               return false;  // real error: let the usual path answer
+            }
+            // lp2-nx t101 (review kernel-io, smaller notes): an error halfway is not the end of the file. The block it
+            // cut is not kept (a short block is taken for the last one); the whole ones are good.
+            read -= read % kBlockCache;
+            if (read == 0) {
+              return false;
             }
             break;
           }
@@ -320,8 +366,15 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
           }
           read += n;
         }
+        if (!lock.owns_lock()) {
+          lock.lock();
+          if (g_cache_no_memory) {
+            return false;  // switched off meanwhile
+          }
+        }
         ++g_cache_failures;
         g_cache_bytes_disk += read;
+        if (ahead_blocks) g_cache_next[id] = end + 1;
         for (uint64_t k = b; k <= end; ++k) {
           const size_t from = static_cast<size_t>(k - b) * kBlockCache;
           if (from >= read) {
@@ -329,12 +382,24 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
           }
           const size_t n = std::min(kBlockCache, read - from);
           const uint64_t ck = (static_cast<uint64_t>(id) << 32) | k;
+          // lp2-nx t101 (review kernel-io #2): another thread may have brought it while the lock was free.
+          if (ahead_blocks) {
+            if (const auto here = g_cache.find(ck); here != g_cache.end()) {
+              TouchBlock(ck, here->second);  // the newest: the pruning below never takes it
+              continue;
+            }
+          }
           BlockCache& new_value = g_cache[ck];
           new_value.data.assign(tmp.begin() + from, tmp.begin() + from + n);
           g_cache_bytes += n;
           TouchBlock(ck, new_value);
+          if (k > last) {
+            new_value.ahead = true;
+            ++g_cache_ahead_blocks;
+          }
         }
       } catch (const std::bad_alloc&) {
+        if (!lock.owns_lock()) lock.lock();
         const uint64_t had = g_cache_bytes >> 20;
         g_cache_no_memory = true;
         g_cache.clear();
@@ -352,6 +417,10 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
       }
     } else {
       ++g_cache_hits;
+      if (it->second.ahead) {  // lp2-nx t101
+        it->second.ahead = false;
+        ++g_cache_ahead_used;
+      }
       TouchBlock(key, it->second);
     }
     const size_t inside = byte_offset + copied - static_cast<size_t>(b * kBlockCache);
@@ -378,7 +447,51 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
                 g_cache_failures, laps ? 100.0 * double(g_cache_hits) / double(laps) : 0.0,
                 double(g_cache_bytes_served) / 1048576.0, double(g_cache_bytes_disk) / 1048576.0,
                 g_cache_evicted);
+    REXLOG_INFO("[io] RAM cache t101: read-ahead {} blocks brought, {} used, {} evicted unused; {} small reads served "
+                "instead of a window fill",
+                g_cache_ahead_blocks, g_cache_ahead_used, g_cache_ahead_wasted, g_cache_window_served);
   }
+  return true;
+}
+
+// lp2-nx t101 (2026-12-30, review kernel-io #3): a small read, from the block cache alone: only when every block of it is
+// here whole enough to answer it. Never reads the SD and never waits: with the lock taken (it is held across an SD read
+// when io_cache_readahead_kb is 0) the window answers as before.
+bool ServeFromCacheOnly(uint32_t id, std::span<uint8_t> buffer, size_t byte_offset) {
+  const size_t request = buffer.size();
+  if (!id || !request || REXCVAR_GET(masseffect_io_cache_mb) <= 0) {
+    return false;
+  }
+  std::unique_lock lock(g_cache_mutex, std::try_to_lock);
+  if (!lock.owns_lock() || g_cache.empty()) {
+    return false;
+  }
+  const uint64_t first = byte_offset / kBlockCache;
+  const uint64_t last = (byte_offset + request - 1) / kBlockCache;
+  for (uint64_t b = first; b <= last; ++b) {
+    const auto it = g_cache.find((static_cast<uint64_t>(id) << 32) | b);
+    const size_t need =
+        b == last ? byte_offset + request - static_cast<size_t>(b * kBlockCache) : kBlockCache;
+    if (it == g_cache.end() || it->second.data.size() < need) {
+      return false;
+    }
+  }
+  size_t copied = 0;
+  for (uint64_t b = first; b <= last; ++b) {
+    const uint64_t key = (static_cast<uint64_t>(id) << 32) | b;
+    BlockCache& block = g_cache.find(key)->second;
+    const size_t inside = byte_offset + copied - static_cast<size_t>(b * kBlockCache);
+    const size_t n = std::min(block.data.size() - inside, request - copied);
+    std::memcpy(buffer.data() + copied, block.data.data() + inside, n);
+    copied += n;
+    if (block.ahead) {
+      block.ahead = false;
+      ++g_cache_ahead_used;
+    }
+    TouchBlock(key, block);
+  }
+  g_cache_bytes_served += copied;
+  ++g_cache_window_served;
   return true;
 }
 
@@ -587,6 +700,100 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
   g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
 }
 }  // namespace
+
+/*
+ * lp2-nx t101 (2026-12-30, review kernel-io #1): write_notes.h. A write to a save that failed or came short was told to the
+ * game and to nobody else, so the content manager dropped the save before it all the same. Only files of writable
+ * devices get here, a few of them; the lock is never held over the SD (WriteTrouble asks for sizes after it).
+ */
+namespace {
+struct WriteNote {
+  uint64_t end = 0;       // the file holds at least this many bytes
+  uint64_t bad_from = 0;  // a write here failed or came short, and none has covered it since (bad_to 0: none)
+  uint64_t bad_to = 0;
+};
+struct WriteNotes {
+  std::mutex mutex;
+  std::map<std::string, WriteNote> files;  // by host path
+};
+WriteNotes& Notes() {
+  static WriteNotes* n = new WriteNotes();  // never destroyed: a file closed during static destruction finds it
+  return *n;
+}
+std::string InsidePrefix(const std::filesystem::path& folder) {
+  return (folder / "").string();  // with the separator, so that "SAVE1" is not inside "SAVE"
+}
+}  // namespace
+
+void NoteWrite(const std::filesystem::path& file, uint64_t offset, uint64_t asked, uint64_t done, bool ok) {
+  std::lock_guard lock(Notes().mutex);
+  WriteNote& note = Notes().files[file.string()];
+  note.end = std::max(note.end, offset + done);
+  if (!ok || done < asked) {
+    note.bad_from = note.bad_to ? std::min(note.bad_from, offset) : offset;
+    note.bad_to = std::max(note.bad_to, offset + std::max<uint64_t>(asked, 1));
+  } else if (note.bad_to && offset <= note.bad_from && offset + done >= note.bad_to) {
+    note.bad_from = note.bad_to = 0;  // the game wrote it again, whole
+  }
+}
+
+void NoteLength(const std::filesystem::path& file, uint64_t length) {
+  std::lock_guard lock(Notes().mutex);
+  WriteNote& note = Notes().files[file.string()];
+  note.end = length;
+  if (note.bad_to && note.bad_from >= length) {
+    note.bad_from = note.bad_to = 0;  // cut off
+  }
+}
+
+void NoteRenamed(const std::filesystem::path& from, const std::filesystem::path& to) {
+  const std::string old_name = from.string(), new_name = to.string(), old_inside = InsidePrefix(from);
+  std::lock_guard lock(Notes().mutex);
+  auto& files = Notes().files;
+  std::map<std::string, WriteNote> moved;
+  for (auto it = files.begin(); it != files.end();) {
+    if (it->first == old_name || it->first.starts_with(old_inside)) {
+      moved[new_name + it->first.substr(old_name.size())] = it->second;
+      it = files.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& [name, note] : moved) {
+    files[name] = note;
+  }
+}
+
+void ForgetWriteNotes(const std::filesystem::path& path) {
+  const std::string name = path.string(), inside = InsidePrefix(path);
+  std::lock_guard lock(Notes().mutex);
+  std::erase_if(Notes().files,
+                [&](const auto& item) { return item.first == name || item.first.starts_with(inside); });
+}
+
+std::string WriteTrouble(const std::filesystem::path& folder) {
+  const std::string inside = InsidePrefix(folder);
+  std::map<std::string, WriteNote> mine;
+  {
+    std::lock_guard lock(Notes().mutex);
+    for (const auto& [name, note] : Notes().files) {
+      if (name.starts_with(inside)) mine[name] = note;
+    }
+  }
+  for (const auto& [name, note] : mine) {
+    const std::string shown = name.substr(inside.size());
+    if (note.bad_to) {
+      return shown + ": a write at " + std::to_string(note.bad_from) + " failed or came short";
+    }
+    FileInfo info;
+    // A file that is not there is left alone: the game may have deleted it by a way not noted.
+    if (GetInfo(rex::to_path(name), &info) && info.total_size < note.end) {
+      return shown + ": " + std::to_string(info.total_size) + " bytes on the card, " + std::to_string(note.end) +
+             " written";
+    }
+  }
+  return {};
+}
 
 uint64_t TrimRangeCache(uint64_t keep_bytes) {  // sasrt-nx (2026-11-09): host_path_file.h
   std::vector<std::shared_ptr<const std::vector<uint8_t>>> gone;  // freed outside the lock
@@ -872,6 +1079,13 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
       return X_STATUS_SUCCESS;
     }
 
+    // lp2-nx t101 (review kernel-io #3): what the block cache already holds is not read from the SD again.
+    static const bool ask_cache = REXCVAR_GET(io_window_asks_cache);
+    if (ask_cache && ServeFromCacheOnly(cache_id_, buffer, byte_offset)) {
+      *out_bytes_read = request;
+      return X_STATUS_SUCCESS;
+    }
+
     X_STATUS state = X_STATUS_SUCCESS;
     const bool served = FillWindow(byte_offset, request, buffer, out_bytes_read, &state);
 
@@ -919,7 +1133,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
   // lap, and those reads are what make a facade take a while to get its proper texture.
   if (cache_id_ && request) {
     size_t read = 0;
-    if (ReadWithCache(file_handle_.get(), cache_id_, buffer, byte_offset, &read)) {
+    if (ReadWithCache(file_handle_.get(), cache_id_, buffer, byte_offset, &read, entry()->size())) {
       *out_bytes_read = read;
       return X_STATUS_SUCCESS;
     }
@@ -956,7 +1170,13 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
   active_window_ = false;
   window_bytes_ = 0;
 
-  if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
+  const bool ok = file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written);
+  // lp2-nx t101 (review kernel-io #1): for the check of a save at its close (write_notes.h).
+  if (entry()) {
+    NoteWrite(static_cast<HostPathEntry*>(entry())->host_path(), byte_offset, buffer.size(),
+              ok ? *out_bytes_written : 0, ok);
+  }
+  if (ok) {
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_END_OF_FILE;
@@ -975,6 +1195,9 @@ X_STATUS HostPathFile::SetLength(size_t length) {
   window_bytes_ = 0;
 
   if (file_handle_->SetLength(length)) {
+    if (entry()) {  // lp2-nx t101 (review kernel-io #1): as WriteSync
+      NoteLength(static_cast<HostPathEntry*>(entry())->host_path(), length);
+    }
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_END_OF_FILE;

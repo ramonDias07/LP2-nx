@@ -192,6 +192,9 @@ struct HttpResult {
 #if defined(__SWITCH__)
 size_t CurlWrite(char* ptr, size_t size, size_t nmemb, void* user) {
   auto* out = static_cast<std::string*>(user);
+  // lp2-nx t101 (2026-12-30, review net-update #10): a room server's answers are a few KiB; an endless one ends here (curl
+  // error 23), as in the updater.
+  if (out->size() + size * nmemb > (4u << 20)) return 0;
   out->append(ptr, size * nmemb);
   return size * nmemb;
 }
@@ -321,7 +324,8 @@ std::filesystem::path MacFilePath() {
   return "netplay_mac.txt";
 }
 
-// lp2-nx t97: this console's id from the factory, 0 if it does not tell. Never logged, sent or written.
+// lp2-nx t97: this console's id from the factory, 0 if it does not tell. Never logged, sent or written (t101: nor
+// anything it can be worked out from; Mix64 below can be undone).
 uint64_t DeviceId() {
   uint64_t id = 0;
 #if defined(__SWITCH__)
@@ -344,8 +348,41 @@ uint64_t Mix64(uint64_t v) {
 // lp2-nx t97: user_data_root()/netplay_console.txt = 64 random bits + a tag made from them and the console's id. The
 // game's folder copied to a second Switch brings the first one's files along: the tag does not match there, and the
 // second one makes its own MAC and XUIDs (the same MAC is also the same address on a relay server).
+// lp2-nx t101 (2026-12-30, review net-update #4): the tag was Mix64 of the two, which gives the console's id back to
+// whoever has the file. Now the file is "<16 digits, random> <6 digits, tag> <12 digits, the player number>". The tag is 24
+// bits of a SHA-256: enough to tell another console, far too few to find the id. The number stands by itself because the
+// old one was also made from the id and the random bits beside it. An old file that is this console's is taken once, with
+// its player number, and written again in the new form: MAC and XUIDs stay.
+constexpr uint64_t kPlayerNumberMask = 0xFFFFFFFFFFFFull;  // OfflineXuid shows 48 bits
+
+uint64_t ConsoleTag(uint64_t salt, uint64_t device) {
+#if defined(__SWITCH__)
+  uint8_t in[24] = {'l', 'p', '2', '-', 'n', 'x', ' ', '2'};
+  StoreBe32(in + 8, static_cast<uint32_t>(salt >> 32));
+  StoreBe32(in + 12, static_cast<uint32_t>(salt));
+  StoreBe32(in + 16, static_cast<uint32_t>(device >> 32));
+  StoreBe32(in + 20, static_cast<uint32_t>(device));
+  uint8_t hash[SHA256_HASH_SIZE];
+  sha256CalculateHash(hash, in, sizeof(in));
+  return LoadBe32(hash) >> 8;
+#else
+  return Mix64(salt ^ device) >> 40;  // DeviceId() is 0 here: nothing to hide
+#endif
+}
+
+uint64_t Random64() {
+  uint64_t v = 0;
+#if defined(__SWITCH__)
+  randomGet(&v, sizeof(v));
+#else
+  std::random_device rd;
+  v = (uint64_t(rd()) << 32) ^ rd();
+#endif
+  return v ? v : 1;
+}
+
 struct Identity {
-  uint64_t seed = 0;     // mixed with the console's id
+  uint64_t seed = 0;     // the player number, 48 bits
   bool own_files = false;  // netplay_mac.txt and netplay_xuid.txt were made on this console
 };
 
@@ -355,32 +392,48 @@ const Identity& ConsoleIdentity() {
     auto* ks = REX_KERNEL_STATE();
     const std::filesystem::path path =
         ks && ks->emulator() ? ks->emulator()->user_data_root() / "netplay_console.txt" : "netplay_console.txt";
+    const std::string file = path.string(), spare = file + ".new";  // spare: complete, if the power went in the rename below
     const uint64_t device = DeviceId();
-    uint64_t salt = 0;
-    {
-      std::ifstream in(path);
-      std::string s, tag;
-      if (in && (in >> s >> tag) && s.size() == 16 && tag.size() == 16) {
-        salt = ParseHex(s);
-        r.own_files = salt && ParseHex(tag) == Mix64(Mix64(salt ^ device) + 1);
+    bool write = true;
+    for (const std::string& name : {file, spare}) {
+      std::ifstream in(name);
+      std::string s, tag, number;
+      if (!in || !(in >> s >> tag) || s.size() != 16) continue;
+      const uint64_t salt = ParseHex(s);
+      if (!salt) continue;
+      if (tag.size() == 6 && (in >> number) && number.size() == 12 && ParseHex(tag) == ConsoleTag(salt, device)) {
+        r.seed = ParseHex(number);
+        r.own_files = true;
+        write = name != file;
+      } else if (tag.size() == 16 && ParseHex(tag) == Mix64(Mix64(salt ^ device) + 1)) {  // t97's file, of this console
+        r.seed = Mix64(salt ^ device) & kPlayerNumberMask;
+        r.own_files = true;
       }
+      if (r.own_files) break;
     }
-    if (!r.own_files) {
-#if defined(__SWITCH__)
-      randomGet(&salt, sizeof(salt));
-#else
-      std::random_device rd;
-      salt = (uint64_t(rd()) << 32) ^ rd();
-#endif
-      if (!salt) salt = 1;
+    if (write) {
+      if (!r.own_files) r.seed = Random64() & kPlayerNumberMask;
+      const uint64_t salt = Random64();
       std::error_code ec;
       std::filesystem::create_directories(path.parent_path(), ec);
-      std::ofstream out(path, std::ios::trunc);
-      if (out) out << Hex(salt, 16, true) << " " << Hex(Mix64(Mix64(salt ^ device) + 1), 16, true) << "\n";
-      NET_LOG("[NET] new player number for this console (console id {}, saved {})", device ? "read" : "NOT read",
-              out ? "yes" : "NO");
+      bool saved = false;
+      {
+        std::ofstream out(spare, std::ios::trunc);
+        if (out) {
+          out << Hex(salt, 16, true) << " " << Hex(ConsoleTag(salt, device), 6, true) << " " << Hex(r.seed, 12, true) << "\n";
+          out.flush();
+          saved = out.good();
+        }
+      }
+      if (saved) {  // the old file goes only when the new one is complete: without either this would be a new player
+        std::remove(file.c_str());
+        saved = std::rename(spare.c_str(), file.c_str()) == 0;
+      }
+      NET_LOG("[NET] {} (console id {}, saved {})",
+              r.own_files ? "netplay_console.txt written again without the console's id, the player number stays"
+                          : "new player number for this console",
+              device ? "read" : "NOT read", saved ? "yes" : "NO");
     }
-    r.seed = Mix64(salt ^ device);
     return r;
   }();
   return identity;
@@ -582,6 +635,21 @@ void LanAnswerLoop() {
 }
 #endif
 
+// lp2-nx t101 (2026-12-30, review net-update #7): the player may choose a relay while the room server is being asked (up to
+// 25 s). The answer then came last and put "connected" and this console's address on the internet over what ApplyRelay had
+// set, and the game gives that address to the strangers of the relay. Asked again after each answer; true: stop there.
+bool RelayTookOver() {
+  if (!RelayWanted()) return false;
+  g_connected = false;
+  const uint32_t ip = QueryLocalIp();
+  if (ip) {
+    g_local_ip = ip;
+    g_online_ip = ip;
+  }
+  NET_LOG("[NET] a relay was chosen while the room server was being asked: its answer is left out");
+  return true;
+}
+
 void DoInit() {
   g_initializing = true;
   std::string address = REXCVAR_GET(netplay_api_address);
@@ -606,11 +674,15 @@ void DoInit() {
   const bool up = Heartbeat();
   if (up) {
     g_connected = true;  // routes below go out
-    const uint32_t ip = Whoami();
-    g_online_ip = ip ? ip : g_local_ip.load();
-    DownloadPortMappings();
-    RegisterPlayer();
-    DeleteSessionsByMac();
+    if (!RelayTookOver()) {
+      const uint32_t ip = Whoami();
+      g_online_ip = ip ? ip : g_local_ip.load();
+      if (!RelayTookOver()) {
+        DownloadPortMappings();
+        RegisterPlayer();
+        DeleteSessionsByMac();
+      }
+    }
   } else {
     g_online_ip = g_local_ip.load();
   }
@@ -635,8 +707,10 @@ bool TryReconnect() {
   g_last_reconnect = now;
   if (!Heartbeat()) return false;
   g_connected = true;
+  if (RelayTookOver()) return false;
   const uint32_t ip = Whoami();
   if (ip) g_online_ip = ip;
+  if (RelayTookOver()) return false;
   DownloadPortMappings();
   RegisterPlayer();
   DeleteSessionsByMac();
@@ -816,6 +890,14 @@ void IpGetConsoleXnAddr(X_XNADDR* out) {
   // of one house were given the router's outside address (PeerIp chooses).
   out->ina = g_local_ip.load() ? g_local_ip.load() : g_online_ip.load();
   out->inaOnline = g_online_ip.load();
+  // lp2-nx t101 (2026-12-30, review net-update #7): with a relay on, the address there and no other, whatever is above.
+  if (const uint32_t relay = RelayWanted() ? RelayIp() : 0) {
+    static std::atomic<bool> said{false};
+    if (uint32_t(out->inaOnline) != relay && !said.exchange(true))
+      REXKRNL_WARN("[NET] this console's online address was not the relay's: the relay's is given to the game");
+    out->ina = relay;
+    out->inaOnline = relay;
+  }
   out->wPortOnline = kPlayerPort;
   out->abOnline[16] = 1;  // PLATFORM_TYPE::Xbox360
   MacBytes(out->abEnet);

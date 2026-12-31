@@ -58,7 +58,9 @@ REXCVAR_DEFINE_INT32(banjo_renut_dynamic_docked_low, 972, "Nuts&Bolts/Graphics",
                      "the user's choice of 2026-11-22; 720 before)")
     .range(360, 1080)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(banjo_renut_dynamic_docked_high, 1080, "Nuts&Bolts/Graphics",
+// lp2-nx t100 (2026-12-30): 810, not 1080. A player's docked log: at 945-1080 lines the GPU region reached 1101 MB
+// and thousands of render targets could not be made (black frames, flicker). 1080 stays reachable from the file.
+REXCVAR_DEFINE_INT32(banjo_renut_dynamic_docked_high, 810, "Nuts&Bolts/Graphics",
                      "banjo_renut_dynamic_resolution_docked: the docked range's high height (a multiple of 9; 1080 is the "
                      "docked display's own size, 900 before night_gpu5)")
     .range(360, 1080)
@@ -128,6 +130,20 @@ REXCVAR_DEFINE_BOOL(lp3_renut_scale_skips_strips, true, "Banjo/Renut",
                     "Off: such targets follow the internal resolution")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// lp2-nx t101 (2026-12-30, review gpu-memory #2): IsShadowMap below knows a shadow map by D24S8 (22), Banjo's. Lost
+// Planet 2's are D24FS8 (23): they followed the 3D's resolution (a 1024x3072 atlas of 1344x4032 or 1536x4608 docked,
+// 22 to 27 MB each of its two images), where the port's rule is the console's size.
+// lp2-nx t101 (2026-12-30, diff review b #2): 2 by default, not 1: at the handheld's 540 lines the console's size is 1.78
+// times the pixels v1.2.2 draws there in every shadow pass; the memory this is for is only short above 720 lines.
+REXCVAR_DEFINE_INT32(lp2_renut_float_shadow_scale, 2, "Banjo/Renut",
+                     "lp2-nx: the scale of square 512, 768 and 1024 D24FS8 depth targets (Lost Planet 2's shadow maps) and "
+                     "of square colour targets of the same sizes (a pair keeps one scale), deko3d only. 2 (default): never "
+                     "above the console's size (under 720 lines they shrink with the 3D, as in v1.2.2). 1: the console's "
+                     "size always (sharper under 720 lines, more GPU time). 0: they follow the 3D's resolution, as before. "
+                     "Read at start")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
 
 namespace {
@@ -135,6 +151,7 @@ namespace {
 // D3DFORMAT low bits of D3DFMT_D24S8 (the shadow maps; the scene's depth is
 // D24FS8).
 constexpr u32 kFormatD24S8 = 22;
+constexpr u32 kFormatD24FS8 = 23;  // lp2-nx t101: Lost Planet 2's shadow maps
 // The SSAO targets' EDRAM base (sub_8232E488).
 constexpr u32 kAmbientOcclusionEdramBase = 1864;
 // The game's screen height (widescreen.h).
@@ -148,6 +165,14 @@ bool IsShadowMap(const d3d::SurfaceDesc &desc, u32 width, u32 height) {
   // The local lights' depth, converted for their atlas.
   return !d3d::IsDepthFormat(desc.Format) && width == 512 &&
          GpuColorFormat((u32(desc.ColorInfo) >> 16) & 0xF) == GpuColorFormat::Fmt16_16_Float;
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-memory #2): lp2_renut_float_shadow_scale's targets. The colour ones too: a colour
+// target of another scale than the depth bound with it cuts the draws to the smaller of the two (package 36z2 below).
+bool IsFloatShadowMap(const d3d::SurfaceDesc &desc, u32 width, u32 height) {
+  if (width != height || (width != 512 && width != 768 && width != 1024))
+    return false;
+  return !d3d::IsDepthFormat(desc.Format) || (u32(desc.Format) & 0x3F) == kFormatD24FS8;
 }
 
 bool IsAmbientOcclusion(const d3d::SurfaceDesc &desc, u32 width, u32 height) {
@@ -211,10 +236,25 @@ void LatchGraphicsOptionsLocked() {
 }
 
 RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolution) {
-  if ((u32(desc.SurfaceInfo) >> 16) & 3)
-    return resolution;  // multisampled: the scene's
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
+  // lp2-nx t101 (2026-12-30, review gpu-memory #2): before the multisampled rule (the shadow maps' sample count is not
+  // in any log, and a pair has the same count).
+  static const int32_t float_shadows = REXCVAR_GET(lp2_renut_float_shadow_scale);
+  if (float_shadows != 0 && resolution.code != 0 && IsDeko3D() && IsFloatShadowMap(desc, width, height)) {
+    if (float_shadows == 1 || resolution.Factor() > 1.0f) {
+      static uint32_t logged = 0;
+      if (logged < 4) {
+        ++logged;
+        RGPU_INFO("[renut] {} target {}x{} x{} samples kept at the console's size while the 3D is at {:.3g}x "
+                  "(lp2_renut_float_shadow_scale)", d3d::IsDepthFormat(desc.Format) ? "shadow depth" : "square colour",
+                  width, height, 1u << ((u32(desc.SurfaceInfo) >> 16) & 3), resolution.Factor());
+      }
+      return {};
+    }
+  }
+  if ((u32(desc.SurfaceInfo) >> 16) & 3)
+    return resolution;  // multisampled: the scene's
   if (IsShadowMap(desc, width, height))
     return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
   if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height))

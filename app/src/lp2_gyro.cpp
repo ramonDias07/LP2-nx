@@ -103,15 +103,31 @@ float Shape(float dps, float deadzone, float full) {
   return std::copysign(deadzone + (1.0f - deadzone) * t, dps);
 }
 
-int16_t AddStick(int16_t now, float add) {
-  return int16_t(std::clamp(float(now) + add * 32767.0f, -32768.0f, 32767.0f));
+// lp2-nx t101 (2026-12-30, review audio-ui #8): the stick and the gyro added past the dead zone, which is put back once.
+// `add` carries the dead zone (Shape), and it was added to a stick already past it: any turn then jumped 24 % more.
+// With the stick at rest the result is `add`, as before.
+int16_t AddStick(int16_t now, float add, float deadzone) {
+  const auto past = [deadzone](float v) {
+    const float m = std::min(1.0f, std::fabs(v));
+    return m <= deadzone ? 0.0f : std::copysign((m - deadzone) / (1.0f - deadzone), v);
+  };
+  const float sum = past(float(now) / 32767.0f) + past(add);
+  if (sum == 0.0f) return 0;
+  return int16_t(std::copysign(deadzone + (1.0f - deadzone) * std::min(1.0f, std::fabs(sum)), sum) * 32767.0f);
 }
 
 void AfterInputState(uint32_t user, rex::input::X_INPUT_STATE *state) {
   if (user != 0) return;
   const std::string &mode = REXCVAR_GET(lp2_gyro_aiming);
   const bool always = mode == "always";
-  if (!always && mode != "aim") return;
+  if (!always && mode != "aim") {
+    if (g_sensor.started) {  // lp2-nx t101 (review audio-ui #8): turned off in the menu; it ran on to the end of the game
+      hidStopSixAxisSensor(g_sensor.handle);
+      g_sensor = Sensor{};
+      REXLOG_INFO("[LP2 gyro] sensor stopped (gyro aiming off)");
+    }
+    return;
+  }
   if (!PickSensor()) return;
   HidSixAxisSensorState s{};
   if (hidGetSixAxisSensorStates(g_sensor.handle, &s, 1) == 0) return;
@@ -132,8 +148,8 @@ void AfterInputState(uint32_t user, rex::input::X_INPUT_STATE *state) {
   if (always || aiming) {
     sx = Shape(yaw_dps, deadzone, full);
     sy = Shape(pitch_dps, deadzone, full);
-    if (sx != 0.0f) state->gamepad.thumb_rx = AddStick(int16_t(state->gamepad.thumb_rx), sx);
-    if (sy != 0.0f) state->gamepad.thumb_ry = AddStick(int16_t(state->gamepad.thumb_ry), sy);
+    if (sx != 0.0f) state->gamepad.thumb_rx = AddStick(int16_t(state->gamepad.thumb_rx), sx, deadzone);
+    if (sy != 0.0f) state->gamepad.thumb_ry = AddStick(int16_t(state->gamepad.thumb_ry), sy, deadzone);
   }
   if (REXCVAR_GET(lp2_gyro_log)) {
     static uint64_t last = 0;

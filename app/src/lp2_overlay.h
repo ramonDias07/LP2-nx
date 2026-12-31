@@ -22,7 +22,10 @@
 #include <rex/ui/imgui_dialog.h>
 
 #include "imgui.h"
+#include <rex/system/xam/save_seen.h>  // lp2-nx t103: the online notice's moment
+
 #include "lp2_clock.h"
+#include "lp2_online_tip.h"
 #include "lp2_update.h"
 #include "renut_engine/gpu/banjo_renut_deko3d.h"  // CompilesInFlight (lp2-nx, the shader notice)
 #include "renut_engine/gpu/backend/render_thread.h"  // ShaderHoldLeft (lp2-nx, 2026-12-05, shader hold)
@@ -31,6 +34,7 @@
 REXCVAR_DECLARE(bool, lp2_show_fps);           // game_menu.cpp
 REXCVAR_DECLARE(int32_t, lp2_overlay_corner);  // game_menu.cpp
 REXCVAR_DECLARE(bool, lp2_shader_notice);      // game_menu.cpp
+REXCVAR_DECLARE(bool, lp2_online_tip);         // game_menu.cpp
 
 namespace lp2::overlay {
 
@@ -45,32 +49,35 @@ class OverlayDialog final : public rex::ui::ImGuiDialog {
   // Cheap: called by the drawer at every pump tick (not always: the drawer stops at the first dialog that wants one, so
   // OnDraw updates the notice too). While false the drawer builds no ImGui frame at all.
   bool WantsFrame() const override {
-    // lp2-nx (2026-12-24): a version just installed counts as good once the pump has run 20 s (lp2_update.cpp).
-    static const auto first = std::chrono::steady_clock::now();
-    static bool confirmed = false;
-    if (!confirmed && std::chrono::steady_clock::now() - first > std::chrono::seconds(20)) {
-      confirmed = true;
-      lp2::update::Confirm();
-    }
-    return REXCVAR_GET(lp2_show_fps) || UpdateNotice() || Holding();
+    ConfirmUpdate();
+    return REXCVAR_GET(lp2_show_fps) || UpdateNotice() || Holding() || TipAlpha() > 0.0f;
   }
 
  protected:
   void OnDraw(ImGuiIO& io) override {
+    ConfirmUpdate();  // the drawer may stop before this dialog's WantsFrame
     const bool fps_on = REXCVAR_GET(lp2_show_fps);
     const bool notice = UpdateNotice();
     const bool hold = Holding();
-    if (!fps_on && !notice && !hold) {
+    const float tip = TipAlpha();  // lp2-nx t103: the online notice at the main menu
+    if (!fps_on && !notice && !hold && tip <= 0.0f) {
       have_ = false;  // a new baseline next time
       return;
     }
     if (!AppImGuiReady()) return;
-    if (menu_open_ && menu_open_()) return;  // the game menu is up (or closing): nothing in the corner
+    if (menu_open_ && menu_open_()) {  // the game menu is up (or closing): nothing in the corner
+      if (tip_state_ == 1) {  // the player opened the menu the notice points at: it does not come back
+        tip_state_ = 2;
+        REXLOG_INFO("[LP2 overlay] online tip: closed by the game menu");
+      }
+      return;
+    }
     // lp2-nx t31 (2026-12-06, teste 29 prints 04:22 / 05:26: green-white stripes and a blue screen held for seconds): while
     // the game thread waits in the shader hold, the last presented frame (often a half-drawn transition) stays up; black
     // in its place, under the notice. Nothing else changes: the hold is a loading pause.
     if (hold)
       ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, IM_COL32(0, 0, 0, 255));
+    if (tip > 0.0f && !hold) blur::DrawOnlineTip(io, tip);
     if (!fps_on && !notice) return;
     Sample();
     if (!logged_) {
@@ -135,7 +142,45 @@ class OverlayDialog final : public rex::ui::ImGuiDialog {
   }
 
  private:
+  // lp2-nx (2026-12-24): a version just installed counts as good once the pump has run 20 s (lp2_update.cpp).
+  // lp2-nx t101 (2026-12-30, review net-update #3): or once 90 images of the game were on the screen (about 3 s). With the
+  // 20 s alone, a player who closed a good version at the logos twice had it taken away. UI thread only.
+  static void ConfirmUpdate() {
+    static const auto first = std::chrono::steady_clock::now();
+    static bool confirmed = false;
+    if (confirmed) return;
+    if (lp2::frame::Shown() < 90 && std::chrono::steady_clock::now() - first <= std::chrono::seconds(20)) return;
+    confirmed = true;
+    lp2::update::Confirm();
+  }
+
   using Clock = std::chrono::steady_clock;
+  // lp2-nx t103 (2026-12-31, the user: a notice about the online mode when the player reaches the main menu): once a
+  // session, kTipDelayS after the game first lists the saves (right after PRESS START: save_seen.h), for kTipShowS, the
+  // last second fading. 0 = not shown now. UI thread only (mutable: WantsFrame is const).
+  static constexpr double kTipDelayS = 2.5, kTipShowS = 20.0;
+  float TipAlpha() const {
+    if (tip_state_ == 2) return 0.0f;
+    if (tip_state_ == 0) {
+      if (!REXCVAR_GET(lp2_online_tip) ||
+          rex::system::xam::g_save_list_asked.load(std::memory_order_relaxed) == 0)
+        return 0.0f;
+      tip_state_ = 1;
+      tip_at_ = Clock::now();
+      REXLOG_INFO("[LP2 overlay] online tip: the game listed the saves, shown in {:.1f} s for {:.0f} s", kTipDelayS,
+                  kTipShowS);
+    }
+    const double s = std::chrono::duration<double>(Clock::now() - tip_at_).count() - kTipDelayS;
+    if (s >= kTipShowS || !REXCVAR_GET(lp2_online_tip)) {
+      tip_state_ = 2;
+      return 0.0f;
+    }
+    if (s < 0.0) return 0.0f;
+    return float(std::clamp(std::min(s / 0.4, kTipShowS - s), 0.0, 1.0));
+  }
+  mutable int tip_state_ = 0;  // 0 waiting for the main menu, 1 timing or shown, 2 done for this session
+  mutable Clock::time_point tip_at_{};
+
   enum class Notice { kOff, kCompiling, kDone, kHolding };  // kHolding: lp2-nx (2026-12-05, shader hold)
 
   static double Seconds(Clock::duration d) { return std::chrono::duration<double>(d).count(); }

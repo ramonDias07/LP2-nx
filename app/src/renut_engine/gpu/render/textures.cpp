@@ -24,6 +24,7 @@
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
+#include "renut_engine/gpu/guest/widescreen.h"  // lp2-nx t101: GuestScreenWidth
 #include "renut_engine/gpu/log.h"
 
 #include <atomic>
@@ -39,6 +40,11 @@ extern plume::RenderTexture *g_lp2_slot_owner[kTextureDescriptorCount];  // lp2-
 // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257): render/draw.cpp, a resolve destination's content drawn
 // into the texture made again for it.
 bool SasrtCarryResolveContentLocked(HostTexture *from, HostTexture *to);
+
+// lp2-nx t101 (2026-12-30, review gpu-memory #1, #11): render/surfaces.cpp, the images that could not be made.
+bool ImageFailedRecentlyLocked(uint64_t key, uint32_t width, uint32_t height);
+void NoteImageFailureLocked(uint64_t key, uint32_t width, uint32_t height, uint64_t bytes, RenderScale scale);
+void NoteImageMadeLocked(uint64_t key, uint32_t width, uint32_t height);
 
 namespace {
 
@@ -1447,6 +1453,18 @@ void CountRtRelease(const HostTexture *t, std::atomic<uint64_t> &n) {
     n.fetch_add(1, std::memory_order_relaxed);
 }
 
+// lp2-nx t101 (2026-12-30, review gpu-memory #1, #11): surfaces.cpp's keys (bit 63 a resolve destination, bit 62 a depth
+// resolve's words), and the depth words images made and the destinations kept for a failed remake, so far.
+constexpr uint64_t ResolveImageKey(u32 texture_va) { return uint64_t(1) << 63 | texture_va; }
+constexpr uint64_t WordsImageKey(u32 texture_va) { return uint64_t(1) << 62 | texture_va; }
+uint64_t g_lp2_words_made = 0;
+uint64_t g_lp2_words_binds = 0;  // review gpu-memory #3: binds that read a depth resolve's words
+uint64_t g_lp2_resolves_kept_old = 0;
+// Review gpu-memory #4: of the destinations a report called idle and overlapped by newer data, those resolved into again
+// before anything read them, and those read first (released, they would have come back as guest memory, which never got
+// their pixels).
+uint64_t g_lp2_dead_rewritten = 0, g_lp2_dead_read = 0;
+
 // GetResolveTextureLocked; 'fetch' receives the header's fetch constant.
 HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderScale scale,
                            const d3d::TextureFetchConstant *header_format, bool depth,
@@ -1505,6 +1523,23 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   bool carry_words = false, carried_wanted = false;
   uint32_t carried_probe = 0;
   std::unique_ptr<HostTexture> carry_from;  // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257)
+  // lp2-nx t101 (2026-12-30, review gpu-memory #1, #11): the image wanted could not be made a moment ago: this resolve is
+  // not done. An image of the same data at another scale or size stays for its readers (the last resolve it got; black or
+  // guest memory before). It is never resolved into: by its allocated size, not the scale's code, which is re-pointed to
+  // other heights (a GPU write past an image hung the console: sasrt_texture_scale_size_check in BindTextureLocked).
+  const bool same_data = slot && slot->render_target && std::memcmp(slot->desc, desc, sizeof(desc)) == 0;
+  if (same_data && slot->lp2_dead) [[unlikely]] {  // lp2-nx t101 (review gpu-memory #4): a counter
+    ++(slot->used_frame != slot->lp2_dead_used ? g_lp2_dead_read : g_lp2_dead_rewritten);
+    slot->lp2_dead = false;
+  }
+  static const bool keep_old = REXCVAR_QUERY(bool, lp2_image_fail_backoff);  // surfaces.cpp
+  if (same_data && !keep_other_format &&
+      (!slot->texture || slot->host_format != format || slot->scale != scale ||
+       slot->alloc_width != scale.Size(slot->width) || slot->alloc_height != scale.Size(slot->height)) &&
+      ImageFailedRecentlyLocked(ResolveImageKey(texture_va), scale.Size(slot->width), scale.Size(slot->height))) {
+    slot->used_frame = g_frame;
+    return nullptr;
+  }
   {  // blur-nx (2026-11-17, audit #5): the reason a destination is made (ResolveRemakeReport)
     uint32_t why = 0;
     if (!slot)
@@ -1526,6 +1561,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     if (why)
       g_rt_made[why].fetch_add(1, std::memory_order_relaxed);
   }
+  std::unique_ptr<HostTexture> old_image;  // lp2-nx t101 (#11): retired once the new one is made
   if (slot && !keep_other_format && (!slot->render_target || std::memcmp(slot->desc, desc, sizeof(desc)) != 0 ||
                !slot->texture || slot->host_format != format || slot->scale != scale ||
                slot->alloc_width != scale.Size(slot->width) || slot->alloc_height != scale.Size(slot->height))) {
@@ -1542,6 +1578,8 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
         slot->dimension == TextureDimension::Tex2D && !slot->stacked && slot->mip_levels == 1 &&
         slot->extra_levels == 0)
       carry_from = std::move(slot);
+    else if (keep_old && same_data && slot->texture && slot->host_format == format)
+      old_image = std::move(slot);  // lp2-nx t101 (#11): its memory would only be back with a later frame's fence anyway
     if (slot) {
       Retire(*slot);
       slot.reset();
@@ -1553,12 +1591,34 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     std::memcpy(slot->desc, desc, sizeof(desc));
     // A depth destination has one component, which the swizzle places.
     if (!Create(*slot, fetch, true, format, !depth && (fetch.Swizzle() & 7) != 0, scale, !depth)) {
-      RGPU_ERROR("Resolve destination {:08X}: {}x{} target creation failed", texture_va,
-                 slot->width, slot->height);
+      static uint64_t failures = 0;  // lp2-nx t101 (#1): the first 64, then at powers of two
+      if (const uint64_t n = ++failures; n <= 64 || (n & (n - 1)) == 0)
+        RGPU_ERROR("Resolve destination {:08X}: {}x{} target creation failed ({} so far)", texture_va,
+                   slot->width, slot->height, n);
+      NoteImageFailureLocked(ResolveImageKey(texture_va), scale.Size(slot->width), scale.Size(slot->height),
+                             uint64_t(scale.Size(slot->width)) * scale.Size(slot->height) *
+                                 plume::RenderFormatSize(format), scale);
       Retire(*slot);
+      // lp2-nx t101 (#11): the old image back in its place (nothing of it was given up: Retire was not called).
+      if (keep_old && carry_from)
+        old_image = std::move(carry_from);
+      if (old_image) {
+        slot = std::move(old_image);
+        slot->used_frame = g_frame;
+        if (const uint64_t n = ++g_lp2_resolves_kept_old; n <= 8 || (n & (n - 1)) == 0)
+          RGPU_INFO("[renut] resolve destination {:08X} ({}x{}, {}) not made again at {}x{}: its old image of {}x{} kept, "
+                    "this resolve not done ({} so far; lp2_image_fail_backoff)", texture_va, slot->width, slot->height,
+                    depth ? "depth" : "colour", scale.Size(slot->width), scale.Size(slot->height), slot->alloc_width,
+                    slot->alloc_height, n);
+      }
       if (carry_from)  // sasrt-nx (2026-11-21; port 257)
         Retire(*carry_from);
       return nullptr;
+    }
+    NoteImageMadeLocked(ResolveImageKey(texture_va), slot->alloc_width, slot->alloc_height);
+    if (old_image) {  // lp2-nx t101 (#11)
+      Retire(*old_image);
+      old_image.reset();
     }
     if (carry_words) {  // renut-ultimate (2026-11-13, sasrt-nx's R2)
       slot->words_wanted = carried_wanted;
@@ -1594,6 +1654,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   slot->gpu_written = true;
   slot->uploaded = true;
   slot->used_frame = g_frame;
+  slot->lp2_written_frame = g_frame;  // lp2-nx t101 (review gpu-memory #4)
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
   if (entry != slot.get()) {
     static const bool keep_previous = REXCVAR_GET(sasrt_resolve_alias_previous);
@@ -2422,6 +2483,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   HostTexture *depth_source = !(slot && slot->gpu_written) ? DepthWordsSource(fetch) : nullptr;
   if (depth_source) {
     EnsureDepthWordsLocked(*depth_source);  // banjo-nx (banjo_renut_depth_words_lazy)
+    ++g_lp2_words_binds;                    // lp2-nx t101 (review gpu-memory #3)
     if (fx)
       fx->depth_source = true;  // banjo-nx (2026-10-19, render-thread proposal 3)
   }
@@ -2752,6 +2814,11 @@ HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
   if (!t)
     return nullptr;
   if (!t->words) {
+    // lp2-nx t101 (2026-12-30, review gpu-memory #1): not at every resolve once it could not be made.
+    // lp2-nx t101 (2026-12-30, diff review b #5): but at every resolve, as in v1.2.2, while the float image has nothing in it
+    // (new, its content not carried): it is written at the first try that succeeds, and its readers see garbage until then.
+    if (t->resolves != 0 && ImageFailedRecentlyLocked(WordsImageKey(texture_va), t->alloc_width, t->alloc_height))
+      return nullptr;
     auto words = std::make_unique<HostTexture>();
     words->width = t->width;
     words->height = t->height;
@@ -2766,8 +2833,13 @@ HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
     words->texture = device->createTexture(desc);
     if (!TextureCreated(words->texture.get())) {
       ReportDeviceLost(device);
+      NoteImageFailureLocked(WordsImageKey(texture_va), t->alloc_width, t->alloc_height,  // lp2-nx t101
+                             uint64_t(t->alloc_width) * t->alloc_height *
+                                 plume::RenderFormatSize(kDepthResolveWordsFormat), t->scale);
       return nullptr;
     }
+    NoteImageMadeLocked(WordsImageKey(texture_va), t->alloc_width, t->alloc_height);
+    ++g_lp2_words_made;
     words->texture->setName("renut depth resolve words");
     const plume::RenderTexture *targets[] = {t->texture.get(), words->texture.get()};
     t->depth_framebuffer = device->createFramebuffer(plume::RenderFramebufferDesc(targets, 2));
@@ -3099,6 +3171,107 @@ TextureMemory TextureMemoryLocked() {
     }
   }
   return usage;
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-memory #6): the resolve destinations used in the last 60 frames that are made again
+// when the 3D's height changes, their bytes at 720 lines (dynamic resolution's step up: render/surfaces.cpp). Not those
+// that stay at the console's size (graphics_options.cpp): a quarter of the screen wide or high, or a shadow map's (512,
+// 768 or 1024 wide and square, or an atlas of squares).
+uint64_t ScaledResolveBytesAt720Locked() {
+  uint64_t bytes = 0;
+  for (const auto &[page, t] : g_resolve_targets) {
+    if (!t || !t->texture || g_frame - t->used_frame > 60)
+      continue;
+    if (t->width * 4 <= GuestScreenWidth() || t->height * 4 <= 720)
+      continue;
+    if ((t->width == 512 || t->width == 768 || t->width == 1024) && t->height % t->width == 0)
+      continue;
+    const uint64_t host = uint64_t(t->alloc_width) * t->alloc_height;
+    if (host)
+      bytes += uint64_t(double(HostTextureBytes(*t)) * (double(t->width) * t->height) / double(host));
+  }
+  return bytes;
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-memory #3 and #4): counters for one test run; nothing is released or skipped.
+void ResolveMemoryReportLocked() {
+  auto *logger = ::rex::GetLoggerRaw(::renut::gpu::log::Gpu);
+  if (!logger || !logger->should_log(spdlog::level::info))
+    return;
+  constexpr uint64_t kIdleFrames = 300;
+  constexpr double kMb = 1048576.0;
+  struct Range {
+    uint32_t first, end;  // guest pages
+    uint64_t written;
+    HostTexture *texture;
+  };
+  std::vector<Range> ranges;  // by first page
+  ranges.reserve(g_textures.size());
+  uint32_t words = 0, words_read = 0, resolves = 0, idle = 0, dead = 0;
+  uint64_t words_bytes = 0, resolve_bytes = 0, idle_bytes = 0, dead_bytes = 0;
+  uint32_t longest = 0;
+  const auto fetch_of = [](const HostTexture &t) {  // what the size and the pages come from is all in 'desc'
+    TextureFetch fetch;
+    std::memcpy(fetch.dword, t.desc, sizeof(fetch.dword));
+    return fetch;
+  };
+  for (const auto &[va, t] : g_textures) {
+    if (!t || !t->texture)
+      continue;
+    if (t->words) {
+      ++words;
+      words_bytes += HostTextureBytes(*t->words);
+      words_read += t->words_wanted || !t->words_views.empty();
+    }
+    uint32_t pages[2], sizes[2];
+    TextureGuestExtent(fetch_of(*t), pages, sizes);
+    if (!sizes[0])
+      continue;
+    // How new its data is: a resolve destination's last resolve; for a texture from guest memory, its last use (a draw
+    // that samples that memory as something else says what is there now).
+    const uint32_t count = (sizes[0] + 0xFFFu) >> 12;
+    ranges.push_back({pages[0], pages[0] + count, t->render_target ? t->lp2_written_frame : t->used_frame, t.get()});
+    longest = std::max(longest, count);
+  }
+  std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return a.first < b.first; });
+  for (const Range &r : ranges) {
+    HostTexture *t = r.texture;
+    if (!t->render_target)
+      continue;
+    const uint64_t bytes = HostTextureBytes(*t);
+    ++resolves;
+    resolve_bytes += bytes;
+    if (t->lp2_dead && t->used_frame != t->lp2_dead_used) {
+      ++g_lp2_dead_read;  // read, and no resolve since (ResolveTarget counts and clears those)
+      t->lp2_dead = false;
+    }
+    if (g_frame - t->used_frame < kIdleFrames)
+      continue;
+    ++idle;
+    idle_bytes += bytes;
+    // Overlapped by a texture with newer data: the ranges that start before its end, from the longest one's reach back.
+    const uint32_t from = r.first > longest ? r.first - longest : 0;
+    auto it = std::lower_bound(ranges.begin(), ranges.end(), from,
+                               [](const Range &a, uint32_t page) { return a.first < page; });
+    bool overlapped = false;
+    for (; it != ranges.end() && it->first < r.end && !overlapped; ++it)
+      overlapped = it->texture != t && it->end > r.first && it->written > t->used_frame;
+    if (!overlapped)
+      continue;
+    ++dead;
+    dead_bytes += bytes;
+    if (!t->lp2_dead) {
+      t->lp2_dead = true;
+      t->lp2_dead_used = t->used_frame;
+    }
+  }
+  RGPU_INFO("Memory: depth words images: {} alive, {:.0f} MB; {} of them ever read ({} made and {} binds that read "
+            "one so far)", words, double(words_bytes) / kMb, words_read, g_lp2_words_made, g_lp2_words_binds);
+  RGPU_INFO("Memory: resolve destinations: {} alive, {:.0f} MB; {} unused for {}+ frames, {:.0f} MB; {} of those "
+            "overlapped by newer data, {:.0f} MB; of the ones called so before, {} resolved into again and {} read "
+            "first so far; {} kept their old image for a failed remake",
+            resolves, double(resolve_bytes) / kMb, idle, kIdleFrames, double(idle_bytes) / kMb, dead,
+            double(dead_bytes) / kMb, g_lp2_dead_rewritten, g_lp2_dead_read, g_lp2_resolves_kept_old);
 }
 
 namespace {

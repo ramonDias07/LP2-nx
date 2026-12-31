@@ -1738,6 +1738,28 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   return changed;
 }
 
+// lp2-nx t101 (2026-12-30, review gpu-draw #1): the words of a chunk that changed with no mark, device against shadow, so the
+// word that differs names the setter that does not mark. Log only; the chain's lock is held.
+[[gnu::cold, gnu::noinline]] void LogMissedChunk(u32 bit, const u8 *bytes, const u8 *shadow, uint64_t states,
+                                                 uint64_t fetch, uint64_t misc, uint64_t touched) {
+  static u32 logged = 0;
+  if (logged++ >= 4)
+    return;
+  const u32 at = kTouchBit.at[bit], words = DeltaChunkSize(kTouchBit.chunk[bit]) / 4;
+  std::string before, after, changed;
+  for (u32 i = 0; i < words; ++i) {
+    u32 a, b;
+    std::memcpy(&a, shadow + at + i * 4, 4);
+    std::memcpy(&b, bytes + at + i * 4, 4);
+    before += fmt::format(" {:08X}", __builtin_bswap32(a));
+    after += fmt::format(" {:08X}", __builtin_bswap32(b));
+    if (a != b)
+      changed += fmt::format(" +0x{:X}", at + i * 4);
+  }
+  RGPU_INFO("[renut] unmarked device chunk +0x{:X}: changed words{}; before{}; after{}; setters' marks {:016X}, dirty tags "
+            "{:016X} {:016X} {:016X}", at, changed, before, after, touched, states, fetch, misc);
+}
+
 [[gnu::hot]] void MarkedDelta(u32 device_va, d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
   namespace h50 = ::ssasr::host50;
   // ssasr-nx (2026-11-27, batch 5 N16): the delta's buffer (grown only: the pooled capture's last delta and more) fetched
@@ -1774,8 +1796,11 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
     if (h50::CensusOn())
       h50::Add(h50::kMarkChecks);
     const uint64_t missed = DifferingChunks(kReadTouchBits & ~(tagged | touched), bytes, c.shadow, neon);
-    for (uint64_t m = missed; m; m &= m - 1)
-      h50::MarksMissed(kTouchBit.at[std::countr_zero(m)], tagged | touched);
+    for (uint64_t m = missed; m; m &= m - 1) {
+      const u32 b = u32(std::countr_zero(m));
+      LogMissedChunk(b, bytes, c.shadow, tag_states, tag_fetch, tag_misc, touched);  // lp2-nx t101
+      h50::MarksMissed(kTouchBit.at[b], tagged | touched);
+    }
     take |= missed;
   }
   if (h50::CensusOn())

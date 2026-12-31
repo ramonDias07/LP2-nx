@@ -11,6 +11,7 @@
 #include <string>
 #include <mutex>  // blur-nx (2026-11-10, port 76; its key 215): g_stack_headers_mutex
 #include <unordered_map>
+#include <utility>  // lp2-nx t101: std::exchange
 #include <vector>
 
 #include <rex/cvar.h>
@@ -74,6 +75,7 @@ namespace renut::gpu {
 extern plume::RenderTexture *g_lp2_slot_owner[kTextureDescriptorCount];  // lp2-nx (t38): backend/video.cpp
 
 void ForgetBoundTargetsLocked();  // sasrt-nx (2026-10-20): render/draw.cpp
+uint64_t ScaledResolveBytesAt720Locked();  // lp2-nx t101 (review gpu-memory #6): render/textures.cpp
 
 namespace {
 
@@ -84,6 +86,13 @@ bool g_resolution_latched = false;
 // render targets at the 3D's own scale (RetireIdleTargetsLocked's walk, every 10 frames; sasrt_dynamic_up_memory).
 RenderScale g_prev_resolution_scale;
 std::atomic<uint32_t> g_current_set_mb{0};
+// lp2-nx t101 (2026-12-30, review gpu-memory #5, #6, #7): what a new GPU block can still have, in MB (UINT32_MAX until the
+// governor's first look); the resolve destinations in use that follow the 3D's height, in MB at 720 lines; the dynamic
+// resolution's height of this frame (0: none); and per mode the lowest height an image could not be made at (0: none).
+std::atomic<uint32_t> g_gpu_room_mb{UINT32_MAX};
+std::atomic<uint32_t> g_scaled_resolves_mb{0};
+int32_t g_dynamic_height_now = 0;
+std::atomic<int32_t> g_failed_height[2]{};
 
 // banjo-nx (2026-10-21, internal resolution): UiScale, the composite's UI target and this frame's redirect to it, and how
 // many frames in a row have had no composite (kMenuFrames of them: menus or loading, drawn at the display's resolution
@@ -382,8 +391,11 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   if (!TextureCreated(surface.texture.get())) {
     surface.texture.reset();
     if (!ReportDeviceLost(device)) {
-      RGPU_ERROR("Surface {:08X}: {}x{} {} target creation failed", surface.guest_va,
-                 host_width, host_height, surface.depth ? "depth" : "color");
+      // lp2-nx t101 (2026-12-30, review gpu-memory #1): the first 64, then at powers of two (23,558 lines in one log).
+      static uint64_t failures = 0;
+      if (const uint64_t n = ++failures; n <= 64 || (n & (n - 1)) == 0)
+        RGPU_ERROR("Surface {:08X}: {}x{} {} target creation failed ({} so far)", surface.guest_va,
+                   host_width, host_height, surface.depth ? "depth" : "color", n);
     }
     return false;
   }
@@ -544,7 +556,12 @@ void RetireIdleTargetsLocked(bool emergency = false) {
                                   plume::RenderFormatSize(surface->format) * surface->samples;
     if (surface->scale == g_resolution_scale)
       current_bytes += target_bytes;  // sasrt_dynamic_up_memory's figure
-    const bool current = surface->scale == g_resolution_scale || surface->scale == g_ui_scale;
+    // lp2-nx t101 (2026-12-30, review gpu-memory #8): with the display at 1080 the HUD's scale is also the 1080 step's, so
+    // in an emergency after a step down from it that whole set counted as current. One still used every frame (the HUD's
+    // own) is never 4 frames unused.
+    const bool ui_only = emergency && g_ui_scale.code != 0 && surface->scale == g_ui_scale &&
+                         !(surface->scale == g_resolution_scale);
+    const bool current = (surface->scale == g_resolution_scale || surface->scale == g_ui_scale) && !ui_only;
     // sasrt_retire_current_idle_frames: the 3D's and the HUD's own scale's targets too after that long unused whatever
     // memory says (900 frames when low)
     if (current && !low && current_idle <= 0)
@@ -574,6 +591,182 @@ uint64_t FramebufferEpochLocked() { return g_framebuffer_epoch; }  // banjo-nx (
 
 RenderScale ResolutionScale() {
   return g_resolution_scale;
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-memory #1, #7, #11): images that could not be made. A target whose creation failed
+// was asked for again at every draw that binds it (6,101 failures in one minute of a player's docked log, 6 frames a
+// second): each try holds the image heap's lock through up to four block attempts, and none can succeed before memory
+// comes back, which takes the fence of a later frame at least. Now one failure is remembered by its image (the target's
+// key, a resolve destination's address) and asked for again after 4, 8, 15, then 30 frames, or from the next frame on
+// once the GPU region or the heap has the room; a smaller size is always tried. The first failure also drops the
+// pooled images (Video::DropTexturePoolLocked) and the next latch does the emergency's releases, as before. While an
+// image is missing the emergency stays on at every frame, as the failed tries kept it before.
+REXCVAR_DEFINE_BOOL(lp2_image_fail_backoff, true, "Banjo/Renut",
+                    "lp2-nx: a render target or resolve destination that could not be made is tried again after 4 to 30 "
+                    "frames, or once there is room for it, not at every draw; a resolve destination that could not be "
+                    "made again at the new resolution keeps its old image. false: as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(lp2_dynamic_failed_height_cap, true, "Banjo/Renut",
+                    "lp2-nx: once an image could not be made for want of memory, dynamic resolution stays under the height "
+                    "of that moment until the game is closed (each mode its own; never under the range's lowest). false: it "
+                    "climbs back, as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(lp2_gpu_room_critical_mb, 48, "Banjo/Renut",
+                     "lp2-nx: the memory governor's critical actions also start when the GPU can have less than this many MB "
+                     "(the GPU region's free space, the kept target blocks and the heap above the CPU side's reserve, "
+                     "sasrt_region_cpu_reserve_mb, which the GPU is refused). 0: off, as before. Read at start")
+    .range(0, 512)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace {
+
+struct FailedImage {
+  uint32_t width = 0, height = 0;  // the host size asked for
+  uint64_t frame = 0;              // the last try (g_sasrt_frames)
+  uint64_t need = 0;               // bytes, with a margin
+  uint32_t tries = 0;
+  bool memory = false;  // plume had no memory for it (its emergency flag was up)
+  bool ready = false;   // there is room now (FailedImagesFrameLocked)
+};
+std::unordered_map<uint64_t, FailedImage> g_failed_images;
+uint64_t g_failed_tries = 0, g_failed_skipped = 0;
+// Plume's emergency flag, taken by NoteImageFailureLocked, for the latch; and an image was asked for and not tried.
+bool g_failed_emergency = false;
+bool g_failed_missing = false;
+
+bool ImageBackoffOn() {
+  static const bool on = REXCVAR_GET(lp2_image_fail_backoff);
+  return on;
+}
+
+// The highest step dynamic resolution may take: under the height an image could not be made at (review gpu-memory #7).
+int AllowedTopStep(int mode, int count) {
+  int top = count - 1;
+  if (const int32_t failed = g_failed_height[mode].load(std::memory_order_relaxed))
+    while (top > 0 && g_dynamic_steps[mode][top] >= failed)
+      --top;
+  return top;
+}
+
+void NoteFailedHeightLocked() {
+  static const bool on = REXCVAR_GET(lp2_dynamic_failed_height_cap);
+  static uint64_t last = 0;
+  // The first of a burst only: the step down that follows it asks for memory the old set still holds.
+  // lp2-nx t101 (2026-12-30, diff review b #4): 90 frames from the last time the cap was set, not from the last failure: an
+  // image that goes on failing at a lower height was one endless burst, and the cap never went down further.
+  const bool burst = last != 0 && g_sasrt_frames - last < 90;
+  const int32_t height = g_dynamic_height_now;
+  if (!on || burst || height == 0)
+    return;
+  const int mode = g_dynamic_docked ? 1 : 0;
+  if (height <= g_dynamic_steps[mode][0])
+    return;  // the lowest step already: fewer pixels are not to be had
+  const int32_t known = g_failed_height[mode].load(std::memory_order_relaxed);
+  if (known != 0 && known <= height)
+    return;
+  last = g_sasrt_frames;
+  g_failed_height[mode].store(height, std::memory_order_relaxed);
+  RGPU_WARN("[renut] dynamic resolution, {} mode: capped at {} lines for this session: an image could not be made at {} "
+            "(lp2_dynamic_failed_height_cap)", mode ? "docked" : "handheld",
+            g_dynamic_steps[mode][AllowedTopStep(mode, g_dynamic_count[mode])], height);
+}
+
+#if defined(PLUME_DEKO3D)
+uint64_t GpuCpuReserveBytes() {
+  return std::max<uint64_t>(banjo::renut_gpu::RegionCpuReserveBytes(), uint64_t(32) << 20);  // plume's least
+}
+
+// Once a frame (the latch): which of the missing images have room now, and the summary line. True while one is missing.
+bool FailedImagesFrameLocked() {
+  const bool missing = std::exchange(g_failed_missing, false);
+  if (g_failed_images.empty())
+    return missing;
+  plume::Deko3DGpuRegionInfo region{};
+  plume::Deko3DGpuRegionFigures(region);
+  const uint64_t heap = plume::Deko3DHeapRoomBytes();
+  const uint64_t largest = region.on ? uint64_t(region.largestFree) : 0;
+  for (auto it = g_failed_images.begin(); it != g_failed_images.end();) {
+    FailedImage &f = it->second;
+    if (g_sasrt_frames - f.frame > 600) {
+      it = g_failed_images.erase(it);  // not asked for any more
+      continue;
+    }
+    f.ready = largest >= f.need || heap >= GpuCpuReserveBytes() + f.need + (uint64_t(4) << 20);
+    ++it;
+  }
+  static uint64_t tries_logged = 0, skipped_logged = 0;
+  static std::chrono::steady_clock::time_point last{};
+  const auto now = std::chrono::steady_clock::now();
+  if ((g_failed_tries != tries_logged || g_failed_skipped != skipped_logged) && now - last >= std::chrono::seconds(5)) {
+    last = now;
+    RGPU_WARN("[renut] images not made: {} tries failed, {} asks not tried since the last line ({} images waiting; the 3D "
+              "at {:.3g}x, the GPU region's largest free range {} MB, heap {} MB; lp2_image_fail_backoff)",
+              g_failed_tries - tries_logged, g_failed_skipped - skipped_logged, g_failed_images.size(),
+              g_resolution_scale.Factor(), largest >> 20, heap >> 20);
+    tries_logged = g_failed_tries;
+    skipped_logged = g_failed_skipped;
+  }
+  return missing;
+}
+#endif
+
+} // namespace
+
+// Also for render/textures.cpp (declared there). 'key': a target's TargetKey (bits 0-57); bit 61 with it: grown by
+// GrowDepthToColourLocked; bit 62 with a texture's VA: a depth resolve's words; bit 63 with it: a resolve destination.
+// Whether an image that could not be made is not to be tried again yet.
+bool ImageFailedRecentlyLocked(uint64_t key, uint32_t width, uint32_t height) {
+  if (g_failed_images.empty())
+    return false;
+  const auto it = g_failed_images.find(key);
+  if (it == g_failed_images.end())
+    return false;
+  const FailedImage &f = it->second;
+  if (uint64_t(width) * height < uint64_t(f.width) * f.height)
+    return false;  // a smaller one than failed (dynamic resolution stepped down)
+  static constexpr uint32_t kWait[4] = {4, 8, 15, 30};
+  const uint64_t age = g_sasrt_frames - f.frame;
+  if (age >= kWait[std::clamp<uint32_t>(f.tries, 1, 4) - 1] || (f.ready && age >= (f.tries > 3 ? 4u : 1u)))
+    return false;
+  ++g_failed_skipped;
+  g_failed_missing |= f.memory;
+  return true;
+}
+
+// 'bytes': the image's size; 'scale': its render scale. Right after the creation failed.
+void NoteImageFailureLocked(uint64_t key, uint32_t width, uint32_t height, uint64_t bytes, RenderScale scale) {
+  bool memory = false;
+#if defined(PLUME_DEKO3D)
+  if (IsDeko3D() && plume::Deko3DTakeMemoryEmergency()) {
+    memory = true;
+    g_failed_emergency = true;  // the latch's, which would have taken it
+  }
+#endif
+  ++g_failed_tries;
+  // lp2-nx t101 (2026-12-30, diff review b #4): only an image above the console's size: one at 1x (a shadow map, a post
+  // buffer, a peak while loading) would have failed at any height.
+  if (memory && scale.Factor() > 1.0f)
+    NoteFailedHeightLocked();
+  if (!ImageBackoffOn())
+    return;
+  FailedImage &f = g_failed_images[key];
+  if (memory && f.tries == 0)
+    Video::DropTexturePoolLocked();  // back with a later frame's fence
+  f.width = width;
+  f.height = height;
+  f.frame = g_sasrt_frames;
+  f.need = bytes + bytes / 4 + (uint64_t(256) << 10);
+  f.memory = memory;
+  f.ready = false;
+  ++f.tries;
+}
+
+void NoteImageMadeLocked(uint64_t key, uint32_t width, uint32_t height) {
+  if (g_failed_images.empty())
+    return;
+  const auto it = g_failed_images.find(key);
+  if (it != g_failed_images.end() && uint64_t(width) * height >= uint64_t(it->second.width) * it->second.height)
+    g_failed_images.erase(it);
 }
 
 // asura-nx (v1.0.0): a game with no composite list (banjo_renut_smaa_after_ps empty) draws at the render scale always.
@@ -756,7 +949,7 @@ void LatchResolutionScaleLocked() {
       // targets were. A change of mode keeps the 720 start (night_gpu2: docking mid-game with the heap at its end).
       if (first_start && docked && DockedStartTop())
         start = count - 1;
-      g_dynamic_step = start;
+      g_dynamic_step = std::min(start, AllowedTopStep(mode, count));  // lp2-nx t101 (review gpu-memory #7)
     }
     ++g_latches;
 #if defined(PLUME_DEKO3D)
@@ -783,6 +976,7 @@ void LatchResolutionScaleLocked() {
     static const bool without_list = REXCVAR_GET(asura_renut_scale_without_composite_list) &&  // asura-nx
                                      banjo::renut_gpu::SmaaAfterPsList().empty();
     scale = (without_list || g_frames_without_composite < kMenuFrames) ? render_scale : display_scale;
+    g_dynamic_height_now = count && scale == render_scale ? chosen : 0;  // lp2-nx t101 (review gpu-memory #7)
 #if defined(PLUME_DEKO3D)
     // The swapchain at the display's size (from sa2-nx 1.0.3.1): the present scales the frame to it.
     // lp2-nx (2026-12-14, from lp3-nx): handheld OUTPUT RESOLUTION 540 = a 960x540 swapchain (lp2_output_height_handheld)
@@ -825,10 +1019,19 @@ void LatchResolutionScaleLocked() {
   // sasrt-nx (2026-11-09 night, sasrt_memory_emergency; port 58): a texture or a block plume could not make since the
   // last frame
   static const bool emergencies = REXCVAR_GET(sasrt_memory_emergency);
-  const bool emergency = plume::Deko3DTakeMemoryEmergency() && emergencies;
+  // lp2-nx t101 (2026-12-30, review gpu-memory #1): NoteImageFailureLocked may have taken plume's flag already; and an
+  // image still missing but not tried this frame keeps the emergency on (not the step down at once: only a new failure).
+  const bool missing = FailedImagesFrameLocked();
+  const bool taken = std::exchange(g_failed_emergency, false);
+  const bool failed_now = (plume::Deko3DTakeMemoryEmergency() || taken) && emergencies;
+  const bool emergency = failed_now || (missing && emergencies);
+  // lp2-nx t101 (review gpu-memory #6): what a step up makes again besides the targets
+  if (g_dynamic_active.load(std::memory_order_relaxed) >= 2 && g_sasrt_frames % 60 == 0)
+    g_scaled_resolves_mb.store(uint32_t(ScaledResolveBytesAt720Locked() >> 20), std::memory_order_relaxed);
   if (emergency) {
     banjo::renut_gpu::g_memory_emergency_looks.store(3, std::memory_order_relaxed);
-    g_dynamic_emergency_step.store(true, std::memory_order_relaxed);
+    if (failed_now)
+      g_dynamic_emergency_step.store(true, std::memory_order_relaxed);
     RetireIdleTargetsLocked(true);
     static uint32_t emergency_logged = 0;
     if (emergency_logged++ < 32)
@@ -848,11 +1051,19 @@ void LatchResolutionScaleLocked() {
     // 7-21 ms under malloc's lock in SASRT's run mem12 (pieces of a few KB that a block or a big allocation cannot use)
     const uint64_t heap = plume::Deko3DHeapRoomBytes();
     uint64_t room = heap + (region.on ? uint64_t(region.freeBytes) : 0);
+    // lp2-nx t101 (2026-12-30, review gpu-memory #5): what the GPU can still have. Plume refuses it the CPU side's reserve
+    // (160 MB here), which 'room' counts: the GPU alone never reached the critical mark (128 MB) before a refusal.
+    uint64_t gpu_room = region.on ? (heap > GpuCpuReserveBytes() ? heap - GpuCpuReserveBytes() : 0) +
+                                        uint64_t(region.freeBytes)
+                                  : heap;
     {  // sasrt-nx (2026-11-11, sasrt_target_block_cache_mb): the kept target blocks are given back at the low mark
       plume::Deko3DTargetCacheInfo cache;
       plume::Deko3DTargetCacheFigures(cache);
       room += cache.bytes;
+      gpu_room += cache.bytes;
     }
+    const uint32_t gpu_mb = uint32_t(std::min<uint64_t>(gpu_room >> 20, 0xFFFFFFF0ull));
+    g_gpu_room_mb.store(gpu_mb, std::memory_order_relaxed);
     if ((heap >> 20) < 48)
       room = std::min(room, heap);
     const uint32_t mb = uint32_t(std::min<uint64_t>(room >> 20, 0xFFFFFFF0ull));
@@ -863,6 +1074,14 @@ void LatchResolutionScaleLocked() {
     const uint64_t cpu_room = heap + (region.on ? uint64_t(region.freeBottom) : 0);
     const uint32_t cpu_mb = cpu_watch ? uint32_t(std::min<uint64_t>(cpu_room >> 20, 0xFFFFFFF0ull)) : UINT32_MAX;
     const bool was_low = banjo::renut_gpu::MemoryLow(), was_critical = banjo::renut_gpu::MemoryCritical();
+    // lp2-nx t101 (review gpu-memory #5): the critical actions before the GPU is refused, not after. By the emergency's
+    // looks (2: this look's own decrement below leaves one until the next).
+    static const uint32_t gpu_mark = uint32_t(REXCVAR_GET(lp2_gpu_room_critical_mb));
+    // lp2-nx t101 (2026-12-30, diff review b #9): on under the mark, off 16 MB above it, not at every look around it.
+    static bool gpu_short = false;
+    gpu_short = gpu_mb < gpu_mark + (gpu_short ? 16u : 0u);
+    if (gpu_short && banjo::renut_gpu::g_memory_emergency_looks.load(std::memory_order_relaxed) < 2)
+      banjo::renut_gpu::g_memory_emergency_looks.store(2, std::memory_order_relaxed);
     banjo::renut_gpu::g_heap_free_mb.store(mb, std::memory_order_relaxed);
     banjo::renut_gpu::g_cpu_free_mb.store(cpu_mb, std::memory_order_relaxed);
     const bool low = banjo::renut_gpu::MemoryLow(), critical = banjo::renut_gpu::MemoryCritical();
@@ -945,8 +1164,8 @@ void LatchResolutionScaleLocked() {
     static uint32_t logged = 0;
     if ((low != was_low || critical != was_critical) && logged++ < 64)
       RGPU_INFO("[renut] {} MB free (heap and GPU region), the CPU side {} MB (heap {} MB, the region's free bottom {} "
-                "MB): {} (sasrt_memory_governor)", mb, cpu_room >> 20, heap >> 20,
-                region.on ? uint64_t(region.freeBottom) >> 20 : 0,
+                "MB), the GPU can have {} MB: {} (sasrt_memory_governor)", mb, cpu_room >> 20, heap >> 20,
+                region.on ? uint64_t(region.freeBottom) >> 20 : 0, gpu_mb,
                 critical ? "critical: dynamic resolution steps down, the stream cache at 48 MB"
                 : low    ? "low: no dynamic resolution step up, the stream cache at 96 MB, idle targets after 60 frames"
                          : "enough again");
@@ -998,6 +1217,15 @@ REXCVAR_DEFINE_BOOL(sasrt_dynamic_up_memory, true, "SASRT/Graphics",
                     "targets free above sasrt_memory_low_mb (the 3D's set now times the pixel ratio)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// lp2-nx t101 (2026-12-30, review gpu-memory #6): a player's docked log: "1080 lines held back: 318 MB free, the next set
+// ~89 MB", the step taken 5 s later and the first image refused 65 ms after it: the resolve destinations are made again
+// at the new height too, and the free figure had the CPU side's reserve in it.
+REXCVAR_DEFINE_BOOL(lp2_dynamic_up_counts_resolves, true, "Banjo/Renut",
+                    "lp2-nx: a step up of the dynamic resolution also needs the GPU to have room for the next set of targets "
+                    "and the resolve destinations in use at the next height, with 48 MB to spare (besides "
+                    "sasrt_dynamic_up_memory's rule). false: as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // lp2-nx t73 (the user 20/12, as di-nx t53): the dynamic resolution has a lower step to take (its switch is on, a
 // range of 2 steps or more, not at the lowest). lp2_clock_impl.h holds the GPU boost while so.
 bool DynamicResolutionCanStepDown() {
@@ -1014,7 +1242,12 @@ int32_t DynamicResolutionLinesNow() {
 void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   const int mode = g_dynamic_docked ? 1 : 0;
   const int count = g_dynamic_active.load(std::memory_order_relaxed);  // rr6-nx (2026-11-22): 0 while its switch is off
-  if (count < 2 || gpu_ms <= 0.0)
+  if (gpu_ms <= 0.0)
+    return;
+  // lp2-nx t101 (2026-12-30, review gpu-memory #7): taken once, whatever this frame does with it. It was only taken by a
+  // step down within 2 s of the last change, and otherwise stayed up for a later, unrelated one.
+  const bool emergency_step = g_dynamic_emergency_step.exchange(false, std::memory_order_relaxed);
+  if (count < 2)
     return;
   // banjo-nx (2026-10-28): up after banjo_renut_dynamic_up_s in a row of fitting, 1 s by default (the user: "be
   // aggressive"). h9 had 20 s, after a loading screen's light frames took the city's 540 to 720 for 12 s (each change
@@ -1060,6 +1293,7 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
     return average * r * r;
   };
   int next = step;
+  const int allowed = AllowedTopStep(mode, count);  // lp2-nx t101 (review gpu-memory #7)
   const int32_t test = DynamicTestSeconds();
   if (test > 0) {
     // The test walks the steps one at a time, up to an end and back.
@@ -1069,8 +1303,9 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
         direction = -direction;
       next = step + direction;
     }
-  } else if (step > 0 && banjo::renut_gpu::MemoryCritical() &&
-             (since >= 2.0 || g_dynamic_emergency_step.exchange(false, std::memory_order_relaxed))) {
+  } else if (step > allowed) {
+    next = allowed;  // lp2-nx t101 (review gpu-memory #7): an image could not be made at this height
+  } else if (step > 0 && banjo::renut_gpu::MemoryCritical() && (since >= 2.0 || emergency_step)) {
     next = step - 1;  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): a smaller set of targets for the heap
   } else if (step > 0 && since >= 5.0 && average > budget) {
     next = 0;
@@ -1080,7 +1315,7 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
         break;
       }
     }
-  } else if (step + 1 < count) {
+  } else if (step + 1 <= allowed) {
     // sasrt-nx (2026-11-09 night, sasrt_dynamic_up_memory; port 58): the next step's set of targets (the 3D's set now,
     // times the pixel ratio: an overestimate, its codes' targets of other heights go) must leave the low mark free
     static const bool up_memory = REXCVAR_GET(sasrt_dynamic_up_memory);
@@ -1090,11 +1325,19 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
       const double r = double(heights[step + 1]) / current;
       const double need_mb = double(g_current_set_mb.load(std::memory_order_relaxed)) * r * r;
       memory_ok = free_mb == UINT32_MAX || double(free_mb) >= double(banjo::renut_gpu::MemoryLowMarkMb()) + need_mb;
+      // lp2-nx t101 (review gpu-memory #6)
+      static const bool with_resolves = REXCVAR_GET(lp2_dynamic_up_counts_resolves);
+      const uint32_t gpu_mb = g_gpu_room_mb.load(std::memory_order_relaxed);
+      const double h720 = double(heights[step + 1]) / 720.0;
+      const double resolves_mb = double(g_scaled_resolves_mb.load(std::memory_order_relaxed)) * h720 * h720;
+      if (with_resolves && gpu_mb != UINT32_MAX && double(gpu_mb) < 48.0 + need_mb + resolves_mb)
+        memory_ok = false;
       static uint32_t held_logged = 0;
       if (!memory_ok && predicted(step + 1) <= up_limit && held_logged++ < 16)
         RGPU_INFO("[renut] dynamic resolution: {} lines held back: {} MB free, the next set ~{:.0f} MB and the low mark "
-                  "{} MB (sasrt_dynamic_up_memory)", heights[step + 1], free_mb, need_mb,
-                  banjo::renut_gpu::MemoryLowMarkMb());
+                  "{} MB; the GPU can have {} MB, the resolves made again ~{:.0f} MB (sasrt_dynamic_up_memory, "
+                  "lp2_dynamic_up_counts_resolves)", heights[step + 1], free_mb, need_mb,
+                  banjo::renut_gpu::MemoryLowMarkMb(), gpu_mb, resolves_mb);
     }
     // lp2-nx t74 (teste81): no step up while the GPU boost is on: its faster frames (21-23 ms at 614 MHz) read as
     // room, the step up came back down 6-12 s later and kept the boost on longer (540 <-> 585 back and forth).
@@ -1104,7 +1347,7 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
     if (since >= up_seconds && std::chrono::duration<double>(now - fits_since).count() >= up_seconds) {
       next = step + 1;
       static const bool one_step = REXCVAR_GET(sasrt_dynamic_up_one_step);  // sasrt-nx (2026-11-09)
-      while (!one_step && next + 1 < count && predicted(next + 1) <= up_limit)
+      while (!one_step && next + 1 <= allowed && predicted(next + 1) <= up_limit)
         ++next;
     }
   }
@@ -1116,8 +1359,10 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   last_change = now;
   fits_since = now;
   RGPU_INFO("[renut] dynamic resolution: 3D at {} lines (the GPU's time a frame {:.1f} ms on average at {}; "
-            "banjo_renut_dynamic_gpu_ms {}, the budget {:.1f} ms with the CPU side's time: sasrt_dynamic_cpu_aware)",
-            heights[next], was, heights[step], DynamicGpuMs(), budget);
+            "banjo_renut_dynamic_gpu_ms {}, the budget {:.1f} ms with the CPU side's time: sasrt_dynamic_cpu_aware; the "
+            "GPU can have {} MB, the resolves in use {} MB at 720 lines)",
+            heights[next], was, heights[step], DynamicGpuMs(), budget, g_gpu_room_mb.load(std::memory_order_relaxed),
+            g_scaled_resolves_mb.load(std::memory_order_relaxed));
 }
 
 void SetTilingExtentLocked(uint32_t width, uint32_t height) {
@@ -1764,6 +2009,13 @@ HostSurface *UiDepthSurfaceLocked(HostSurface *scene_depth) {
   return scene_depth && scene_depth->depth ? MakeUiTarget(g_ui_depth, scene_depth) : nullptr;
 }
 
+// lp2-nx t101 (2026-12-30, review gpu-memory #1): after BuildTarget failed (it has set the size, format and samples).
+static void NoteTargetFailure(uint64_t key, const HostSurface &surface) {
+  const uint32_t width = surface.scale.Size(surface.width), height = surface.scale.Size(surface.height);
+  NoteImageFailureLocked(key, width, height, uint64_t(width) * height * plume::RenderFormatSize(surface.format) *
+                                                 uint32_t(surface.samples), surface.scale);
+}
+
 HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   // blur-nx (2026-11-10, port 76; its key 217: blur_renut_surface_size_guard): no Xbox 360 target is wider or taller than
   // 8192; a header that reads so is not one (a temporary on the stack, read after the stack was reused).
@@ -1826,15 +2078,26 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     // another target: TargetKey.)
     min_width = std::max(min_width, slot->width);
     min_height = std::max(min_height, slot->height);
+    // lp2-nx t101 (2026-12-30, review gpu-memory #1): the smaller image stays for the surfaces it covers.
+    if (ImageFailedRecentlyLocked(key, scale.Size(min_width), scale.Size(min_height)))
+      return nullptr;
     RetireTarget(*slot);
-  } else if (!slot) {
-    slot = std::make_unique<HostSurface>();
-    slot->guest_va = surface_va;
+  } else {
+    if (!slot) {
+      slot = std::make_unique<HostSurface>();
+      slot->guest_va = surface_va;
+    }
+    // lp2-nx t101 (review gpu-memory #1): not at every draw, and no epoch moves for it.
+    if (ImageFailedRecentlyLocked(key, scale.Size(min_width), scale.Size(min_height)))
+      return nullptr;
   }
   ++g_surface_epoch;
   ++g_sasrt_table_epoch;  // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54): a target built
-  if (!BuildTarget(*slot, *desc, min_width, min_height, scale))
+  if (!BuildTarget(*slot, *desc, min_width, min_height, scale)) {
+    NoteTargetFailure(key, *slot);  // lp2-nx t101 (review gpu-memory #1)
     return nullptr;
+  }
+  NoteImageMadeLocked(key, scale.Size(min_width), scale.Size(min_height));
   // No defined content yet; D3D12 wants a new target discarded (or cleared)
   // before anything else uses it, and a resolve may read it before any draw.
   if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
@@ -1855,13 +2118,22 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
   if (!desc || FindHostSurfaceLocked(surface_va) != depth)
     return depth;
   const uint32_t min_width = std::max(width, depth->width), min_height = std::max(height, depth->height);
+  // lp2-nx t101 (2026-12-30, review gpu-memory #1): the growth failed a moment ago: the depth stays as it is (the draws
+  // are cut to its size, as before rr6_depth_covers_colour) instead of being lost at every draw.
+  const RenderScale scale = depth->scale;
+  const uint64_t grown_key = TargetKey(*desc, true, depth->format, scale) | uint64_t(1) << 61;
+  if (ImageFailedRecentlyLocked(grown_key, scale.Size(min_width), scale.Size(min_height)))
+    return depth;
   RGPU_INFO("Depth target {:08X}: {}x{} grown to {}x{}, the colour target over it (rr6_depth_covers_colour)", surface_va,
             depth->width, depth->height, min_width, min_height);
   RetireTarget(*depth);
   ++g_surface_epoch;
   ++g_sasrt_table_epoch;  // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54)
-  if (!BuildTarget(*depth, *desc, min_width, min_height, depth->scale))
+  if (!BuildTarget(*depth, *desc, min_width, min_height, scale)) {
+    NoteTargetFailure(grown_key, *depth);
     return nullptr;
+  }
+  NoteImageMadeLocked(grown_key, scale.Size(min_width), scale.Size(min_height));
   if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
     TransitionSurfaceLocked(depth, plume::RenderTextureLayout::DEPTH_WRITE);
     cmd->discardTexture(depth->texture.get());

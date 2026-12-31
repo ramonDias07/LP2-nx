@@ -140,6 +140,11 @@ struct HostTexture {
   // banjo-nx (2026-10-18): a resolve destination as the target of DrawResolveCopy (draw.cpp), made at its first one.
   std::unique_ptr<plume::RenderFramebuffer> copy_framebuffer;
   uint64_t resolves = 0;
+  // lp2-nx t101 (2026-12-30, review gpu-memory #4), counters only (ResolveMemoryReportLocked): the last frame it was made
+  // or resolved into, and that a report found it idle and overlapped by newer data (its used_frame then).
+  uint64_t lp2_written_frame = 0;
+  uint64_t lp2_dead_used = 0;
+  bool lp2_dead = false;
   // asura-nx (asura_renut_stacked_resolve_alias): a sequence bumped each time a color resolve writes this
   // destination, and whether a stacked 2D array texture aliases its tiled slices (textures.cpp
   // StackedResolveSource); the stacked texture's per-layer views and framebuffers for the copy draw.
@@ -396,5 +401,9 @@ struct TextureMemory {
   uint64_t resolve_bytes = 0;
 };
 TextureMemory TextureMemoryLocked();
+// lp2-nx t101 (2026-12-30, review gpu-memory #3 and #4): two info lines, counters only, nothing released: the depth
+// resolves' second (words) images and how many were ever read, and the resolve destinations long unused and overlapped by
+// newer data. Walks every host texture: for the memory report.
+void ResolveMemoryReportLocked();
 
 } // namespace renut::gpu

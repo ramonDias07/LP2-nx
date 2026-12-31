@@ -151,7 +151,11 @@ void MaybeReportMemory() {
     const size_t heap = envHasHeapOverride() ? size_t(envGetHeapOverrideSize()) : __nx_heap_size;
     static uint32_t reports = 0;
     const int every = REXCVAR_GET(banjo_renut_heap_walk_every);
-    if (every > 0 && reports++ % uint32_t(every) == 0) {
+    // lp2-nx t101 (2026-12-30, review gpu-memory #12): no walk for a line nobody gets (18-23 ms on the render thread, a
+    // dropped frame every 5 minutes; the shipped log_level is warn).
+    auto *logger = ::rex::GetLoggerRaw(::renut::gpu::log::Gpu);
+    const bool info = logger && logger->should_log(spdlog::level::info);
+    if (info && every > 0 && reports++ % uint32_t(every) == 0) {
       const auto walk_start = std::chrono::steady_clock::now();
       const struct mallinfo mi = mallinfo();
       const double walk_ms =
@@ -222,6 +226,10 @@ void MaybeReportMemory() {
             "which {} resolve targets {:.0f} MB), memexport {:.0f} MB",
             targets, Mb(target_bytes), ResolutionScale().Factor(), textures.textures, Mb(textures.bytes),
             textures.resolve_targets, Mb(textures.resolve_bytes), Mb(memexport));
+  // lp2-nx t101 (2026-12-30, review gpu-memory #3 and #4): every second report (a minute at the 30 s default).
+  static uint32_t resolve_reports = 0;
+  if (++resolve_reports % 2 == 0)
+    ResolveMemoryReportLocked();
   RGPU_INFO("Memory: host: upload rings {:.0f} MB, stream cache {:.0f} MB in a {:.0f} MB pool "
             "({} streams, {} index ranges), memexport readback {:.0f} MB, command buffers "
             "{:.0f} MB in {} ({} live) + {:.0f} MB in {} spare, shader cache {:.0f} MB, "

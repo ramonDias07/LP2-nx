@@ -188,7 +188,9 @@ void AudioSystem::WorkerThreadMain() {
       break;
     }
 
-    if (!pumped) {
+    // lp2-nx t101 (2026-12-30, review audio-ui #5): not after a timeout, which has waited its 500 ms already: a frame asked
+    // for just after it (the end of a shader hold) then waited up to 500 ms more, with silence.
+    if (!pumped && result.first != rex::thread::WaitResult::kTimeout) {
       SCOPE_profile_cpu_i("apu", "Sleep");
       rex::thread::Sleep(std::chrono::milliseconds(500));
     }

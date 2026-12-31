@@ -69,6 +69,8 @@ void RexSwitchApmAllowRam1600(int allow);
 void RexSwitchApmApply(void);
 int RexSwitchApmRestore(void);
 int RexSwitchApmActive(void);
+int RexSwitchApmTried(void);     // lp2-nx t101: 1 = the last request was carried out (applied or really rejected)
+int RexSwitchApmHandheld(void);  // lp2-nx t101: 1 = apm itself is in the handheld mode now
 int RexSwitchDockedEffective(void);
 }
 REXCVAR_DECLARE(bool, banjo_gpu_boost);  // cpu/banjo_enhancements.cpp
@@ -90,6 +92,14 @@ REXCVAR_DEFINE_INT32(lp2_cpu_boost_mhz, 1428, "LP2/Clock",
                      "load is checked again and the CPU comes back when the base clock would no longer be saturated, when "
                      "set to 0 and when the game closes. If sys-clk or HorizonOC also "
                      "sets the CPU the port pauses itself and keeps that clock. Live");
+// lp2-nx t101 (2026-12-30, diff review b #1): v1.2.2 ended every CPU boost about 3 s after the frame rate was fine (its load
+// test was the wrong way round); the corrected rule keeps it for as long as the base clock would be saturated. Both here, to
+// compare the console's power without another build.
+REXCVAR_DEFINE_INT32(lp2_cpu_boost_end_rule, 0, "LP2/Clock",
+                     "lp2-nx: when a CPU boost ends. 0: when the load check (every 3 s) says the base clock would no longer be "
+                     "saturated. 1: also when the frame rate has been fine (above ~27 fps) for 3 s, as v1.2.2 did (shorter "
+                     "boosts, started again more often). Live")
+    .range(0, 1);
 // lp2-nx (2026-11-29, t50, like XMOW 0.1.35e xmow_gpu_boost_teto): the list the user approved, 0 / 614 / 768.
 REXCVAR_DEFINE_INT32(lp2_gpu_boost_mhz, 614, "LP2/Clock",
                      "lp2-nx: GPU boost CEILING in MHz (clkrst), handheld and docked: 0 = off, 614 or 768 (any other value "
@@ -135,6 +145,9 @@ constexpr int64_t kStartWinNs = 1000000000LL;      // 1 s saturated at the base 
 constexpr int64_t kCheckNs = 3000000000LL;         // a boost is checked again every 3 s
 constexpr int kCores = 3;                          // the cores an application runs on
 constexpr int64_t kSamplerNs = 100000000LL;        // each core's idle ticks read every 0.1 s
+// lp2-nx t101 (2026-12-30, review cpu-core #6): a core without a new reading counts with its last one, up to this age.
+constexpr int64_t kCoreKeepNs = 500000000LL;
+constexpr int kNoNewTicksToFallback = 60;          // ticks in a row without any reading (3 s boosting): no measure
 
 std::atomic<bool> g_paused_pub{false};
 std::atomic<bool> g_thread_started{false};
@@ -159,6 +172,8 @@ constexpr float kLowMs = 1000.0f / 24.0f;
 std::atomic<int64_t> g_low_since{0};   // ns since when the average is above kLowMs, 0 = not low
 std::atomic<bool> g_released{false};   // Release .. Resume: the focus is away, the worker sets nothing
 std::atomic<bool> g_active_pub{false};
+// The official GPU boost: an apply or a restore is running on its thread. (Here since t101: TickGpu waits for it.)
+std::atomic<bool> g_factory_busy{false};
 
 // Time-weighted average of a load (%).
 struct LoadAcc {
@@ -192,6 +207,11 @@ struct State {
   int64_t boost_since_ns = 0;
   int64_t last_need_ns = 0;
   LoadAcc acc;           // the load since the last decision
+  // lp2-nx t101 (2026-12-30, review verificacao-resto "New bug"): the figures of the line that says why a boost ended.
+  int checks = 0;            // 3 s load checks made in this boost
+  double check_avg = -1.0;   // the last check: busiest core (%), and the same scaled to the base clock
+  double check_eq = -1.0;
+  uint32_t kept_start = 0;   // g_cpu_kept when the boost started
   LoadAcc minute;        // the load over the 60 s summary window
   int64_t boost_acc_ns = 0;  // time in BOOST in the current 60 s window
   int64_t window_start_ns = 0;
@@ -234,8 +254,12 @@ struct CoreSample {
 CoreSample g_core[kCores];
 struct CoreLast {
   uint64_t tick = 0, idle = 0;
+  double busy = -1.0;   // lp2-nx t101 (review cpu-core #6): the last busy share (%) of this core, -1 = none yet
+  int64_t busy_ns = 0;  // and when it was read
 };
 CoreLast g_core_last[kCores];
+uint32_t g_cpu_kept = 0;  // readings whose busiest core was one without a new sample (worker only)
+int g_cpu_no_new = 0;     // ticks in a row without any reading (worker only)
 int g_cpu_measure = 0;  // 0 not known yet, 1 ok, -1 none (worker only)
 int64_t g_cpu_measure_since = 0;
 int g_gpu_measure = 0;  // 0 not opened yet, 1 ok, -1 none (worker only)
@@ -272,7 +296,8 @@ void StartSamplers() {
 // measure (the frame-rate fallback).
 double SampleCpuLoad(int64_t now) {
   if (g_cpu_measure < 0) return -1.0;
-  double best = -1.0;
+  bool fresh = false;       // a core has a new reading
+  double best_new = -1.0;   // the busiest of the cores with a new reading
   for (int c = 0; c < kCores; ++c) {
     uint64_t t = g_core[c].tick.load(std::memory_order_acquire);
     uint64_t i = g_core[c].idle.load(std::memory_order_relaxed);
@@ -288,8 +313,18 @@ double SampleCpuLoad(int64_t now) {
     }
     if (t == last.tick) continue;  // no new reading yet (the worker ticks faster than the sampler while boosting)
     const double busy = 100.0 * (1.0 - double(i - last.idle) / double(t - last.tick));
-    best = std::max(best, std::clamp(busy, 0.0, 100.0));
-    last = {t, i};
+    last = {t, i, std::clamp(busy, 0.0, 100.0), now};
+    best_new = std::max(best_new, last.busy);
+    fresh = true;
+  }
+  // lp2-nx t101 (2026-12-30, review cpu-core #6): the samplers are not in step with each other nor with the 0.05 s ticks, so
+  // one tick can see only some of the cores. The busiest is taken over all of them, the others with their last reading.
+  double best = -1.0;
+  if (fresh) {
+    for (const CoreLast& last : g_core_last) {
+      if (last.busy >= 0.0 && now - last.busy_ns <= kCoreKeepNs) best = std::max(best, last.busy);
+    }
+    if (best > best_new) ++g_cpu_kept;
   }
   if (g_cpu_measure == 0) {
     if (g_cpu_measure_since == 0) g_cpu_measure_since = now;
@@ -301,9 +336,29 @@ double SampleCpuLoad(int64_t now) {
       REXLOG_WARN("[LP2 clock] CPU load measure: NONE (no idle ticks in 3 s): CPU BOOST follows the frame rate");
     }
   }
-  if (best < 0.0 && g_cpu_measure >= 0) return -2.0;
-  return best;
+  if (best >= 0.0) {
+    g_cpu_no_new = 0;
+    return best;
+  }
+  if (g_cpu_measure < 0) return -1.0;
+  // lp2-nx t101 (2026-12-30): samplers that stopped answering must not hold a boost for ever: the frame-rate rule decides
+  // until a reading comes back.
+  if (g_cpu_measure > 0 && ++g_cpu_no_new >= kNoNewTicksToFallback) {
+    static bool said = false;
+    if (!said) {
+      said = true;
+      REXLOG_WARN("[LP2 clock] CPU load measure: no new reading in {} ticks: CPU BOOST follows the frame rate meanwhile",
+                  g_cpu_no_new);
+    }
+    return -1.0;
+  }
+  return -2.0;
 }
+
+// lp2-nx t101 (2026-12-30, review verificacao-resto "New bug"): what SampleCpuLoad's value means. The old test (load > -1.5)
+// had it the wrong way round: "no new reading" (-2) went to the frame-rate rule and "no measure" (-1) to the load rule.
+bool CpuLoadNoNew(double load) { return load < -1.5; }                        // -2: measured, nothing new this tick
+bool CpuLoadMeasured(double load) { return load >= 0.0 || CpuLoadNoNew(load); }  // the load rule decides
 
 // The GPU load (%) from the driver; -1 = no measure.
 double SampleGpuLoad() {
@@ -441,6 +496,15 @@ void LogChange(int64_t now, uint32_t before_hz, int new_mhz, const char* why, bo
   }
 }
 
+// lp2-nx t101 (2026-12-30, review verificacao-resto "New bug"): one line per CPU boost end, with the rule that ended it.
+// Call it before g.boost is cleared. Holds g_lock.
+void LogCpuBoostEnd(int64_t now, const char* rule) {
+  REXLOG_INFO("[LP2 clock] CPU boost ended by: {}; lasted {:.1f} s, {} load checks, the last {:.1f} % at the ceiling = {:.1f} % at "
+              "the base {} MHz (stays from {:.0f} %; -1 = no check); average frame {:.1f} ms; {} readings used a core's kept value",
+              rule, double(now - g.boost_since_ns) / 1e9, g.checks, g.check_avg, g.check_eq, g.orig_hz / 1000000u, kCpuLoadPct,
+              g_avg_ms.load(std::memory_order_relaxed), g_cpu_kept - g.kept_start);
+}
+
 // The CPU part of a tick. Holds g_lock. `load`: the busiest core's load over `dt`, -2 = no new reading this tick,
 // -1 = no measure.
 void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double load) {
@@ -462,6 +526,7 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       g.held = false;
       g.set_mhz = 0;
     }
+    if (g.boost) LogCpuBoostEnd(now, "the menu (set to 0)");
     g.boost = false;
     g_active_pub.store(false);
     g.window_start_ns = 0;
@@ -469,7 +534,7 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
   }
   if (g.paused) return;
 
-  const bool measured = load > -1.5;
+  const bool measured = CpuLoadMeasured(load);  // lp2-nx t101: false only when there is no measure at all
   if (gap) {
     g.acc.Reset();
   } else if (load >= 0.0) {
@@ -500,6 +565,9 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
     g.orig_hz = cpu;
     g.set_mhz = 0;
     g.acc.Reset();
+    g.checks = 0;
+    g.check_avg = g.check_eq = -1.0;
+    g.kept_start = g_cpu_kept;
     g_active_pub.store(true);
     if (avg >= 0.0) {
       REXLOG_WARN("[LP2 clock] CPU boost on (busiest core {:.1f}% at {} MHz for 1 s) -> {} MHz", avg, cpu / 1000000u, want);
@@ -507,20 +575,42 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       REXLOG_WARN("[LP2 clock] CPU boost on (no load measure; avg {:.1f} ms) -> {} MHz (base {} MHz)",
                   g_avg_ms.load(std::memory_order_relaxed), want, cpu / 1000000u);
     }
+  } else if (g.set_mhz != want && g.orig_hz + kTolHz >= uint32_t(want) * 1000000u) {
+    // lp2-nx t101 (2026-12-30): the ceiling was lowered in the menu to the base clock or under it (as TickGpu does): the base
+    // back and no boost. The frame-rate end used to hide this within 3 s; the load rule could hold the CPU under its base.
+    const bool ok = SetCpu(g.orig_hz);
+    LogChange(now, uint32_t(g.set_mhz) * 1000000u, int(g.orig_hz / 1000000u), "ceiling not above the base", ok);
+    LogCpuBoostEnd(now, "the menu (ceiling not above the base)");
+    g.boost = false;
+    g.held = false;
+    g.set_mhz = 0;
+    g.acc.Reset();
+    g_active_pub.store(false);
+    return;
   } else {
     // BOOST: checked every 3 s. The load at the ceiling scaled to the base clock still saturated = stay.
     bool end = false;
     double avg = -1.0, eq = -1.0;
+    const char* rule = measured ? "the load rule" : "the frame-rate rule (no load measure)";
+    // lp2-nx t101 (2026-12-30, diff review b #1): with a measure too, for lp2_cpu_boost_end_rule = 1 (kept fresh in rule 0,
+    // so that a change in the middle of a boost does not end it at once).
+    if (g_need_since.load(std::memory_order_relaxed) != 0) g.last_need_ns = now;
     if (measured) {
       if (g.acc.t >= kCheckNs) {
         avg = g.acc.Avg();
         g.acc.Reset();
         const double base_mhz = double(g.orig_hz) / 1e6;
         eq = base_mhz > 0.0 ? avg * double(want) / base_mhz : 0.0;
+        ++g.checks;
+        g.check_avg = avg;
+        g.check_eq = eq;
         end = eq < kCpuLoadPct && g_low_since.load(std::memory_order_relaxed) == 0;
       }
+      if (!end && REXCVAR_GET(lp2_cpu_boost_end_rule) == 1 && now - g.last_need_ns >= kNoNeedNs) {
+        end = true;
+        rule = "the frame-rate rule (fine for 3 s; lp2_cpu_boost_end_rule = 1)";
+      }
     } else {
-      if (g_need_since.load(std::memory_order_relaxed) != 0) g.last_need_ns = now;
       end = now - g.boost_since_ns >= kBoostMinNs && now - g.last_need_ns >= kNoNeedNs;
     }
     if (end) {
@@ -534,6 +624,7 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
         REXLOG_WARN("[LP2 clock] CPU boost off after {:.1f} s (CPU -> {} MHz{})", double(now - g.boost_since_ns) / 1e9,
                     g.orig_hz / 1000000u, ok ? "" : ", REFUSED");
       }
+      LogCpuBoostEnd(now, rule);
       g.boost = false;
       g.held = false;
       g.set_mhz = 0;
@@ -570,6 +661,13 @@ void TickCpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       g_paused_pub.store(true);
       REXLOG_WARN("[LP2 clock] another clock tool (sys-clk / HorizonOC) is setting the CPU: CPU BOOST paused, it keeps its "
                   "clock");
+      // lp2-nx t101 (2026-12-30, review cpu-core #2): paused = not boosting. No clock is written: the tool's stays.
+      LogCpuBoostEnd(now, "another clock tool (paused)");
+      g.boost = false;
+      g.held = false;
+      g.set_mhz = 0;
+      g.acc.Reset();
+      g_active_pub.store(false);
       return;
     }
     why = dock_change ? "docked change" : gap ? "resumed" : system ? "reset to the base rate" : "changed by another tool";
@@ -640,6 +738,9 @@ void TickGpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       const int64_t since = g_need_since.load(std::memory_order_relaxed);
       if (since == 0 || now - since < kNeedNs) return;
     }
+    // lp2-nx t101 (2026-12-30, diff review b #3): the official profile is being applied or taken away: the rate read now is
+    // not the base to give back, and the apply would take the boost's rate for its own. Looked at again in 1 s.
+    if (g_factory_busy.load()) return;
     reads.Read();
     if (reads.gpu == 0 || reads.gpu + kTolHz >= want_hz) return;  // nothing to do at or above the ceiling
     if (reads.gpu < kGpuFloorHz) return;  // FastLoad's temporary rate: wait for the real base
@@ -691,6 +792,9 @@ void TickGpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
     if (g_need_since.load(std::memory_order_relaxed) != 0) gg.last_need_ns = now;
     end = now - gg.boost_since_ns >= kBoostMinNs && now - gg.last_need_ns >= kNoNeedNs;
   }
+  // lp2-nx t101 (2026-12-30, diff review b #3): not while the official profile is being applied: the old base written now would
+  // read as a rejection of it, which is final. The next check ends the boost, at the base the apply leaves.
+  if (end && g_factory_busy.load()) end = false;
   if (end) {
     const bool ok = gg.base_hz != 0 ? SetGpu(gg.base_hz) : true;
     if (avg >= 0.0) {
@@ -734,6 +838,13 @@ void TickGpu(int want, int64_t now, int64_t dt, bool gap, Reads& reads, double l
       g_gpu_paused_pub.store(true);
       REXLOG_WARN("[LP2 clock] another clock tool (sys-clk / HorizonOC) is setting the GPU: GPU BOOST paused, it keeps its "
                   "clock");
+      // lp2-nx t101 (2026-12-30, review cpu-core #2): paused = not boosting. While it stayed marked active the dynamic
+      // resolution could not step up (surfaces.cpp, t74). No clock is written: the tool's stays.
+      REXLOG_INFO("[LP2 clock] GPU boost ended by: another clock tool (paused); lasted {:.1f} s, GPU at {} MHz; the dynamic "
+                  "resolution may step up again", double(now - gg.boost_since_ns) / 1e9, reads.gpu / 1000000u);
+      gg.boost = false;
+      gg.acc.Reset();
+      g_gpu_active_pub.store(false);
       return;
     }
     g_resets_gpu.fetch_add(1, std::memory_order_relaxed);
@@ -761,7 +872,8 @@ void Tick() {
     cpu_dt = cpu_dt_pending + dt_ns;
     cpu_dt_pending = 0;
   } else {
-    cpu_dt_pending = cpu_load > -1.5 && !gap ? cpu_dt_pending + dt_ns : 0;
+    // lp2-nx t101 (2026-12-30, review verificacao-resto "New bug"): kept for the next reading only when there will be one.
+    cpu_dt_pending = CpuLoadNoNew(cpu_load) && !gap ? cpu_dt_pending + dt_ns : 0;
   }
   const double gpu_load = want_gpu > 0 && !gg.paused ? SampleGpuLoad() : -1.0;
   if (g.boost) g.boost_acc_ns += dt_ns;
@@ -842,9 +954,11 @@ int StartDetached(void* (*fn)(void*)) {
 void AtExit() { Shutdown(); }
 
 // ---- OFFICIAL GPU BOOST + BOOST WITH RAM 1600 (XMOW xmow_gpu_boost.cpp) ----
-std::atomic<bool> g_factory_busy{false};  // an apply or a restore is running on its thread
 bool g_factory_state = false;             // what ProbeFactory believes is applied (the game thread only)
 bool g_ram_applied = false;               // lp2_factory_ram1600 at the time of the last apply
+// lp2-nx t101 (2026-12-30, review cpu-core #1): the last apply changed nothing and was not a real rejection: ask again.
+std::atomic<bool> g_factory_retry{false};
+constexpr int kFactoryRetries = 5;        // per handheld period: the clocks may never be readable
 
 bool FactoryWanted() { return REXCVAR_GET(lp2_factory_boost) && REXCVAR_GET(banjo_gpu_boost); }
 
@@ -889,10 +1003,22 @@ bool FactoryApply(bool on) {
     RexSwitchApmApply();
     REXLOG_WARN("[LP2 gpu boost] on: {}", RexSwitchApmActive() ? "GPU 460.8 MHz active"
                                                                : "not applied (see [apm] in rex_stderr.log: no safe profile)");
+    if (!RexSwitchApmActive() && !RexSwitchApmTried()) g_factory_retry.store(true);  // lp2-nx t101: before busy is cleared
     if (!FactoryWanted() && RexSwitchApmActive()) {
       // Turned off from the menu while this was being applied.
       RexSwitchApmRestore();
       REXLOG_WARN("[LP2 gpu boost] turned off right after applying (asked during the apply): previous profile restored");
+    }
+    // lp2-nx t101 (2026-12-30, diff review b #3): a GPU boost that started before the profile (just after undocking, at 307.2
+    // MHz) would have written that rate over it at its end, with nothing to apply the profile again.
+    if (RexSwitchApmActive()) {
+      constexpr uint32_t kProfileHz = 460800000u;
+      std::lock_guard<std::mutex> lock(g_lock);
+      if (gg.boost && !gg.dock && gg.base_hz + kTolHz < kProfileHz) {
+        REXLOG_INFO("[LP2 clock] GPU boost: the base to give back is now {} MHz (was {}): the official profile is on",
+                    kProfileHz / 1000000u, gg.base_hz / 1000000u);
+        gg.base_hz = kProfileHz;
+      }
     }
     g_factory_busy.store(false);
     return nullptr;
@@ -910,6 +1036,15 @@ bool FactoryApply(bool on) {
 void ProbeFactory() {
   const bool dock = RexSwitchDockedEffective() != 0;
   const bool want = FactoryWanted() && !dock;
+  // lp2-nx t101 (2026-12-30, review cpu-core #1): game thread only.
+  static int handheld_probes = 0;  // probes in a row in handheld (2 = the clocks had time to settle after undocking)
+  static int failed = 0;
+  handheld_probes = dock ? 0 : std::min(handheld_probes + 1, 2);
+  if (!want) failed = 0;
+  if (g_factory_retry.exchange(false)) {
+    g_factory_state = false;  // nothing is applied
+    if (want) ++failed;
+  }
   const bool ram = REXCVAR_GET(lp2_factory_ram1600);
   if (want && g_factory_state && RexSwitchApmActive() && ram != g_ram_applied) {
     if (FactoryApply(false)) {
@@ -919,6 +1054,17 @@ void ProbeFactory() {
     return;
   }
   if (want == g_factory_state) return;
+  // lp2-nx t101 (2026-12-30, review cpu-core #1): a session started docked applies the profile once the console is really in
+  // handheld: apm's own mode says so, the docked clocks are gone, and no FastLoad holds the GPU at 76.8 MHz (the check of
+  // the apply would read it as a rejection, which is final).
+  if (want && !RexSwitchApmActive()) {
+    if (failed >= kFactoryRetries || g_factory_busy.load() || plume::Deko3DCompileBoostActive()) return;
+    if (!RexSwitchApmHandheld()) {
+      handheld_probes = 0;
+      return;
+    }
+    if (handheld_probes < 2) return;
+  }
   if (FactoryApply(want)) {
     g_factory_state = want;
     if (want) g_ram_applied = ram;
@@ -985,6 +1131,7 @@ void RestoreLocked(const char* when) {
     const bool ok = SetCpu(g.orig_hz);
     REXLOG_WARN("[LP2 clock] CPU -> {} MHz (restored {}{})", g.orig_hz / 1000000u, when, ok ? "" : ", REFUSED");
   }
+  if (g.boost) LogCpuBoostEnd(NowNs(), when);  // lp2-nx t101
   g.held = false;
   g.set_mhz = 0;
   g.boost = false;

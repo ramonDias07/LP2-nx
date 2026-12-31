@@ -27,9 +27,15 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/overlay/achievement_icon_cache.h>
 
+#if REX_PLATFORM_SWITCH
+#include <unistd.h>  // fsync
+#endif
+
 #include "../../sdk/src/kernel/xam/netplay/lan_relay.h"  // lp2-nx t93: the server screen
 #include "../../sdk/src/kernel/xam/netplay/lan_relay_servers.h"
 #include "game_menu_fonts.h"
+#include "lp2_online_tip.h"  // lp2-nx t103
+#include "game_menu_zh.h"    // lp2-nx t100: this port's own rows in Chinese
 #include "game_menu_text.h"  // blur-nx (2026-11-18): the menu's text in the Xbox 360's twelve languages
 
 #include <rex/system/flags.h>              // rex::system::EffectiveLanguage
@@ -41,6 +47,7 @@
 // libnx's shared font service (switch.h is not included: its types clash with the SDK's). pl.h's PlFontData.
 extern "C" {
 void RexSwitchPerfSetStacks(bool on);  // lp2-nx t61 (sdk/src/ui/switch_perf.cpp)
+void RexSwitchPerfSetReports(bool on);  // lp2-nx t101: the 10 s reports, with DIAGNOSTIC LOG
 struct BlurPlFontData {
   uint32_t type, offset, size;
   void* address;
@@ -64,6 +71,10 @@ void ApplyGamertag(const std::string& tag);  // lp2-nx t93: at once
 uint64_t OnlineXuid();  // xlive_api.cpp: this console's online XUID (0009...), made once, kept in the SD
 }  // namespace rex::kernel::xam::netplay
 
+namespace rex::cvar {
+std::string ConfigFileError(const std::string& path);  // cvar.cpp: empty when the file parses
+}
+
 // blur-nx (2026-11-18): the menu's colour and font, both at once (the font: the atlas made again between frames).
 REXCVAR_DEFINE_STRING(menu_color, "Green", "UI",
                       "The game menu's colour: Green, Yellow, Red, Blue, Purple, Pink, Orange, White or Rainbow");
@@ -86,6 +97,10 @@ REXCVAR_DEFINE_INT32(lp2_overlay_corner, 0, "LP2/Overlay",
     .range(0, 3);
 
 // lp2-nx (2026-11-28, shader notice; the user: a notice on screen while the game compiles shaders it did not know; lp2_overlay.h).
+// lp2-nx t103 (2026-12-31, the user: a notice about the online mode at the main menu; lp2_online_tip.h, lp2_overlay.h).
+REXCVAR_DEFINE_BOOL(lp2_online_tip, true, "LP2/Overlay",
+                    "A notice at the main menu, once a session: how to choose the gamertag and the server for the "
+                    "online co-op (in the console's or the menu's language)");
 REXCVAR_DEFINE_BOOL(lp2_shader_notice, true, "LP2/Overlay",
                     "A line in the overlay's corner while the game compiles shaders it did not have yet (each one can "
                     "hold the game 100-150 ms): how many are left, then DONE for 3 s. Apart from the FPS counter; the "
@@ -166,6 +181,9 @@ std::string TrDD(int id, int a, int d) {
   std::snprintf(b, sizeof(b), Tr(id), a, d);
   return b;
 }
+
+bool MenuIsZh() { return g_lang == 10 || g_lang == 11; }  // lp2-nx t101: game_menu_zh.h's texts (Simplified for both)
+const char* ZhOr(const char* en, const char* zh) { return MenuIsZh() ? zh : en; }
 
 // XLanguage (1 English ... 12 Russian) to the table's row.
 int RowOfXLanguage(uint32_t x) {
@@ -291,15 +309,75 @@ bool IsTableLine(const std::string& line, std::string* name) {
   return true;
 }
 
+// lp2-nx t101 (2026-12-30, review audio-ui #4): the save's steps, safe at every point where the console can lose power.
+// The new text goes to lp2.toml.tmp and to the card (fsync); lp2.toml becomes lp2.toml.save-old; the .tmp becomes
+// lp2.toml (the Switch's file system renames onto no existing file); the old one goes. It was: lp2.toml removed, then the
+// rename, so a stop between them left no lp2.toml and the next start wrote the template over the player's options.
+constexpr const char* kSaveTmp = ".tmp";
+constexpr const char* kSaveOld = ".save-old";
+std::string g_config_recovered;  // RecoverConfigFile's line, for the log (it runs before the log is up)
+
+std::filesystem::path Beside(const std::filesystem::path& path, const char* suffix) {
+  std::filesystem::path p = path;
+  p += suffix;
+  return p;
+}
+
+// The file's text; a missing file is an empty one. False when it is there and could not be read whole.
+bool ReadConfigText(const std::filesystem::path& path, std::string* text) {
+  text->clear();
+  std::error_code ec;
+  if (std::filesystem::status(path, ec).type() == std::filesystem::file_type::not_found)
+    return true;
+  std::FILE* f = std::fopen(path.string().c_str(), "rb");
+  if (!f)
+    return false;
+  char buffer[4096];
+  size_t n;
+  while ((n = std::fread(buffer, 1, sizeof(buffer), f)) > 0)
+    text->append(buffer, n);
+  const bool ok = std::ferror(f) == 0;
+  std::fclose(f);
+  return ok;
+}
+
+bool WriteConfigText(const std::filesystem::path& path, const std::string& text) {
+  std::FILE* f = std::fopen(path.string().c_str(), "wb");
+  if (!f)
+    return false;
+  bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+  ok = std::fflush(f) == 0 && ok;
+#if REX_PLATFORM_SWITCH
+  // lp2-nx t101 (2026-12-30, diff review a C9): a refused flush alone does not fail the save (as in the game saves' code):
+  // if the Switch always refused it here, the menu would never save again.
+  if (fsync(fileno(f)) != 0)
+    REXLOG_WARN("game menu: the card refused the flush of {}: the save goes on", path.string());
+#endif
+  return std::fclose(f) == 0 && ok;
+}
+
+// A whole settings file: some text, its last line ended (UpdateConfigFile ends every line), and it parses.
+bool WholeConfigFile(const std::filesystem::path& path) {
+  std::string text;
+  return ReadConfigText(path, &text) && !text.empty() && text.back() == '\n' &&
+         rex::cvar::ConfigFileError(path.string()).empty();
+}
+
 // Each key set (its line replaced, or added at the end of its part) or removed; the rest of the file as it was. A map key
 // (input_p1_a) goes in its table ([input_p1] a = ...) when the file has that table, as the shipped files did.
 bool UpdateConfigFile(const std::filesystem::path& path, const std::vector<FileEdit>& edits) {
   std::string text;
+  // lp2-nx t101 (2026-12-30, diff review a B1): a save before this one may have failed at both renames: no lp2.toml, its
+  // text beside it. Read as "no file", this save's few keys became the whole file. Not back even now: nothing is written.
+  RecoverConfigFile(path);
   {
-    std::ifstream in(path, std::ios::binary);
-    if (in)
-      text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    std::error_code path_ec, old_ec;
+    const auto old_size = std::filesystem::file_size(Beside(path, kSaveOld), old_ec);
+    if (!old_ec && old_size != 0 && std::filesystem::status(path, path_ec).type() == std::filesystem::file_type::not_found)
+      return false;
   }
+  if (!ReadConfigText(path, &text))
+    return false;  // lp2-nx t101: never write a file with only this save's keys over one that could not be read
   const bool crlf = text.find("\r\n") != std::string::npos;
   std::vector<std::string> lines;
   {
@@ -374,20 +452,32 @@ bool UpdateConfigFile(const std::filesystem::path& path, const std::vector<FileE
     out += l;
     out += crlf ? "\r\n" : "\n";
   }
-  std::filesystem::path temporary = path;
-  temporary += ".tmp";
-  {
-    std::ofstream o(temporary, std::ios::binary | std::ios::trunc);
-    if (!o)
-      return false;
-    o.write(out.data(), std::streamsize(out.size()));
-    if (!o.good())
-      return false;
+  const std::filesystem::path temporary = Beside(path, kSaveTmp), old = Beside(path, kSaveOld);
+  std::error_code ec, ignored;
+  if (!WriteConfigText(temporary, out)) {
+    std::filesystem::remove(temporary, ignored);
+    return false;
   }
-  std::error_code ec;
-  std::filesystem::remove(path, ec);  // the Switch's file system renames onto no existing file
+  const bool had_file = std::filesystem::status(path, ec).type() != std::filesystem::file_type::not_found;
+  if (had_file) {
+    std::filesystem::remove(old, ignored);
+    ec.clear();
+    std::filesystem::rename(path, old, ec);
+    if (ec) {  // lp2.toml is still there, as it was
+      std::filesystem::remove(temporary, ignored);
+      return false;
+    }
+  }
+  ec.clear();
   std::filesystem::rename(temporary, path, ec);
-  return !ec;
+  if (ec) {
+    if (had_file)
+      std::filesystem::rename(old, path, ignored);
+    return false;
+  }
+  if (had_file)
+    std::filesystem::remove(old, ignored);
+  return true;
 }
 
 // ---- The settings ---------------------------------------------------------------------------------------------------
@@ -410,8 +500,11 @@ std::vector<Choice> OnOff() { return {C(kOn, "true", "true"), C(kOff, "false", "
 // vez"), as LP3's game_menu.cpp (2026-12-02) and XMOW 0.1.39's CargarPadrao: two rows at the end of the Settings tab, each
 // run by A twice. RESTORE DEFAULTS puts every row of the menu (and the controls) back to the user's own defaults: the
 // values of lp2_padrao.toml beside lp2.toml (read at each restore: a change of the file needs no rebuild and no restart),
-// else the port's compiled default. FACTORY SETTINGS puts them back to the port's compiled defaults. The rows and the
+// else the row's default_choice. FACTORY SETTINGS puts them all back to default_choice. The rows and the
 // "#reset" of the controls tabs are actions (IsAction): no value of the file.
+// lp2-nx t101 (2026-12-30, review audio-ui #1): default_choice, not the cvar's C++ default, which is the base's for many
+// keys (log "info", rumble 100, sharpness 0 ...). Every row's default_choice is the released lp2.toml's value: a release
+// that changes one there changes it in MakeSettings and in katamari_switch_defaults.toml too.
 constexpr const char* kRestoreKey = "#restore";
 constexpr const char* kFactoryKey = "#factory";
 // `key = value` lines before the first [table], strings quoted, "#" starts a comment.
@@ -426,7 +519,7 @@ std::map<std::string, std::string> ReadPadrao(const std::filesystem::path& path)
   std::map<std::string, std::string> out;
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    REXLOG_INFO("game menu: no {}: RESTORE DEFAULTS uses the compiled-in defaults", path.string());
+    REXLOG_INFO("game menu: no {}: RESTORE DEFAULTS uses the menu's own defaults", path.string());
     return out;
   }
   std::string line;
@@ -453,6 +546,23 @@ std::map<std::string, std::string> ReadPadrao(const std::filesystem::path& path)
       value = TrimPadrao(std::string_view(value).substr(0, hash));
     }
     out[key] = value;
+  }
+  // lp2-nx t101 (2026-12-30, review audio-ui #1): the file as v1.2.2 shipped it, never touched, says CPU boost 0 while the
+  // release's own lp2.toml has 1428 (the row's default). Only that exact file: one the player edited is obeyed.
+  static const std::map<std::string, std::string> kShippedV122 = {
+      {"msaa_level", "1"},
+      {"frame_cap", "30"},
+      {"input_xbox_layout", "false"},
+      {"input_joycon_sideways", "true"},
+      {"input_joycon_sideways_stick", "true"},
+      {"banjo_renut_render_height_handheld", "540"},
+      {"lp2_show_fps", "true"},
+      {"input_rumble", "false"},
+      {"lp2_cpu_boost_mhz", "0"},
+  };
+  if (out == kShippedV122) {
+    out.erase("lp2_cpu_boost_mhz");
+    REXLOG_INFO("game menu: {} is v1.2.2's own: its CPU boost 0 is not used", path.string());
   }
   REXLOG_INFO("game menu: {}: {} key(s) for RESTORE DEFAULTS", path.string(), out.size());
   return out;
@@ -500,6 +610,21 @@ const GameMenuDialog::Setting* g_restore_confirm = nullptr;  // the restore row 
 const GameMenuDialog::Setting* g_restore_done = nullptr;     // the restore row just run (its value says so)
 
 // lp3-nx t73: the PROFILE tab, as Xenia's Create Profile (gamertag box; its Xbox Live: this console's online XUID).
+// lp2-nx t100 (2026-12-30): this port's own rows in Chinese (game_menu_zh.h), by their English label, when the menu's
+// language is Chinese (rows 10 and 11 of the table; one Simplified text for both).
+void ZhApply(std::vector<Setting>& s) {
+  if (g_lang != 10 && g_lang != 11)
+    return;
+  for (Setting& x : s)
+    for (const MenuZhRow& z : kMenuZhRows)
+      if (x.label == z.label) {
+        x.label = z.zh_label;
+        if (z.zh_help)
+          x.help = z.zh_help;
+        break;
+      }
+}
+
 std::vector<Setting> MakeProfile() {
   std::vector<Setting> s;
   if (rex::cvar::GetFlagInfo(kGamertagKey)) {
@@ -562,6 +687,7 @@ std::vector<Setting> MakeProfile() {
   on_off_row("UPNP", kUpnpKey, 0,
              "ASKS THE ROUTER TO OPEN THE PORTS THE GAME OPENS, SO PLAYERS ON OTHER NETWORKS CAN JOIN THE ROOMS YOU "
              "CREATE. OFF, OR A ROUTER WITHOUT UPNP: OPEN THEM BY HAND. TAKEN AT THE NEXT START");
+  ZhApply(s);
   return s;
 }
 
@@ -602,7 +728,7 @@ std::vector<Setting> MakeSettings(const std::string& file) {
       // lp2-nx t57 (the xmow-nx standard 14/12): its list; 480 is 477 here (the internal height is a multiple of 9)
       {C("1280x720", "720", "720"), C("1088x612", "612", "612"), C("960x540", "540", "540"),
        C("848x477", "477", "477"), C("640x360", "360", "360")},
-      0, Tr(H_HANDHELD));
+      2, Tr(H_HANDHELD));  // lp2-nx t101: 540, the release's
   // lp2-nx (2026-12-14, from lp3-nx 13/12): handheld OUTPUT RESOLUTION, a 960x540 swapchain at 540 (surfaces.cpp)
   // lp2-nx t57 (the xmow-nx standard): 1080 above the screen's own, refused (720) without the memory (plume resize)
   add(T_OUTPUT_HANDHELD, "lp2_output_height_handheld", false,
@@ -612,14 +738,15 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   // rr6-nx (2026-11-22, the user: "a separate toggle for handheld and docked dynamic resolution"): each mode's switch
   // under its fixed resolution; the help says its range (banjo_renut_dynamic_*_low / _high, as set).
   const auto lines = [](const char *key) { return std::atoi(rex::cvar::GetFlagByName(key).c_str()); };
-  add(T_DYN_HANDHELD, "banjo_renut_dynamic_resolution_handheld", false, on_off(), 1,
+  add(T_DYN_HANDHELD, "banjo_renut_dynamic_resolution_handheld", false, on_off(), 0,  // t101: ON, the release's
       TrDD(H_DYN_HANDHELD, lines("banjo_renut_dynamic_handheld_low"), lines("banjo_renut_dynamic_handheld_high")));
   add(T_DOCKED, "banjo_renut_render_height_docked", false,
       // lp2-nx t57 (the xmow-nx standard 14/12): its list (480 is 477, a multiple of 9)
-      {C("1920x1080", "1080", "1080"), C("1600x900", "900", "900"), C("1280x720", "720", "720"),
+      {C("1920x1080 (EXPERIMENTAL)", "1080", "1080"), C("1600x900 (EXPERIMENTAL)", "900", "900"),
+       C("1280x720", "720", "720"),
        C("1088x612", "612", "612"), C("960x540", "540", "540"), C("848x477", "477", "477"),
        C("640x360", "360", "360")},
-      0, Tr(H_DOCKED));
+      2, Tr(H_DOCKED));  // lp2-nx t100: 720 the default (the release file's), not 1080
   // lp2-nx t55 (menu standard 13/12: OUTPUT RESOLUTION under the internal one): this renderer has two display sizes
   // when docked (render_scale codes 0 and 2: 720 and 1080, surfaces.cpp); handheld is the 720 screen's own. At the next
   // start: the HUD's surfaces are made at the display's scale.
@@ -632,12 +759,12 @@ std::vector<Setting> MakeSettings(const std::string& file) {
       1, Tr(H_OUTPUT_DOCKED));
   // lp2-nx (2026-12-14, menu standard: UPSCALER under OUTPUT): banjo_renut_upscale_filter, read every frame (ui_scale.cpp)
   add(T_UPSCALER, "banjo_renut_upscale_filter", false,
-      {C("Off", "4", "4"), C("Bilinear", "0", "0"), C("Bicubic", "1", "1"), C("CAS", "2", "2"), C("FSR1", "3", "3")}, 1,
-      Tr(H_UPSCALER));  // lp2-nx t57: OFF (4, nearest) first, as xmow-nx
+      {C("Off", "4", "4"), C("Bilinear", "0", "0"), C("Bicubic", "1", "1"), C("CAS", "2", "2"), C("FSR1", "3", "3")}, 0,
+      Tr(H_UPSCALER));  // lp2-nx t57: OFF (4, nearest) first, as xmow-nx; t101: and the default, the release's
   // lp2-nx (2026-12-14): CAS's sharpness (banjo_renut_upscale_sharpness, read every frame)
   add(T_UPSCALE_SHARP, "banjo_renut_upscale_sharpness", false,
-      {C("0%", "0", "0"), C("25%", "25", "25"), C("50%", "50", "50"), C("75%", "75", "75"), C("100%", "100", "100")}, 0,
-      Tr(H_UPSCALE_SHARP));
+      {C("0%", "0", "0"), C("25%", "25", "25"), C("50%", "50", "50"), C("75%", "75", "75"), C("100%", "100", "100")}, 4,
+      Tr(H_UPSCALE_SHARP));  // t101: 100 %, the release's
   add(T_DYN_DOCKED, "banjo_renut_dynamic_resolution_docked", false, on_off(), 0,
       TrDD(H_DYN_DOCKED, lines("banjo_renut_dynamic_docked_low"), lines("banjo_renut_dynamic_docked_high")));
   // lp2-nx (2026-12-10, t88, the user): ONE rumble row (OFF, 25 to 100 %) instead of on/off: input_rumble_strength (sdk
@@ -646,7 +773,12 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   add(T_RUMBLE, "input_rumble_strength", false,
       {C(kOff, "0", "0"), C("25%", "25", "25"), C("50%", "50", "50"), C("75%", "75", "75"), C("100%", "100", "100")}, 0,  // OFF: the user's setting = the default
       Tr(H_RUMBLE));
-  add(T_SMAA, "banjo_renut_smaa", false, on_off(), 0, Tr(H_SMAA));
+  // lp2-nx t103 (2026-12-31, the user: "tira coisa q não tem efeito no port, acredito q msaa e saa não fazem nda"): the
+  // SMAA row is out of this port's menu: it runs on no frame here (banjo_renut_smaa_after_ps is empty: no composite
+  // shader of LP2 is listed). MSAA stays (the user: "se tem efeito pode deixar"): none, or the game's own 2x.
+#ifdef LP2_MENU_AA
+  add(T_SMAA, "banjo_renut_smaa", false, on_off(), 1, Tr(H_SMAA));  // lp2-nx t101: OFF, the release's
+#endif
   // lp2-nx t66 (2026-12-17, the user: "a heavy motion blur, take it out or reduce it, an option in the menu"):
   // lp2_motion_blur over the game's uMotionBlurFilter (src/cpu/lp2_motion_blur.cpp), read every frame.
   if (rex::cvar::GetFlagInfo("lp2_motion_blur")) {
@@ -660,19 +792,14 @@ std::vector<Setting> MakeSettings(const std::string& file) {
              "ORIGINAL. APPLIES LIVE.";
     s.push_back(std::move(x));
   }
-  // katamari-nx (2026-11-24, the user: "Make sure 4xmsaa is on by default"): Katamari's default is 4x (its toml and
-  // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118).
-#if defined(KATAMARI_BUILTIN_CONFIG)
-  constexpr int kMsaaDefault = 2;
-#else
+  // lp2-nx t101 (2026-12-30, review audio-ui #1): off, as the release and the base (port 118); 4x was Katamari's.
   constexpr int kMsaaDefault = 0;
-#endif
   add(T_MSAA, "msaa_level", false, {C(kOff, "1", "1"), C("2x", "2", "2"), C("4x", "4", "4")}, kMsaaDefault,
       Tr(H_MSAA));
   // blur-nx (2026-11-18, the user: "make 4 core mode an option ... on by default and a warning that it is highly
   // reccomended to be left on").
   add(T_FOURCORE, "four_core_mode", true, on_off(), 0, Tr(H_FOURCORE));
-  add(T_XBOXLAYOUT, "input_xbox_layout", false, on_off(), 0, Tr(H_XBOXLAYOUT));
+  add(T_XBOXLAYOUT, "input_xbox_layout", false, on_off(), 1, Tr(H_XBOXLAYOUT));  // lp2-nx t101: OFF, the release's
   add(T_SIDEWAYS, "input_joycon_sideways", false, on_off(), 0, Tr(H_SIDEWAYS));
   add(T_SIDEWAYS_STICK, "input_joycon_sideways_stick", false, on_off(), 0, Tr(H_SIDEWAYS_STICK));
   // lp2-nx (2026-12-22, a player's request, the user: "the same as LP3's"): gyro aiming (lp2_gyro.cpp), off by default.
@@ -734,7 +861,7 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     x.label = "FPS counter";
     x.key = "lp2_show_fps";
     x.choices = on_off();  // 0 On, 1 Off
-    x.default_choice = 1;  // Off
+    x.default_choice = 0;  // On: the release's (lp2-nx t101)
     x.help = "Frames per second and the GPU's time per frame in a corner while playing (lp2_overlay_corner in the "
              "config file picks the corner)";
     s.push_back(std::move(x));
@@ -748,6 +875,17 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     x.default_choice = 0;  // On
     x.help = "A line in the corner while the game compiles new shaders (short hitches): press START to pause and let "
              "them finish";
+    s.push_back(std::move(x));
+  }
+  // lp2-nx t103 (2026-12-31): the online notice at the main menu (lp2_online_tip.h). English and Chinese, as the rows around.
+  if (rex::cvar::GetFlagInfo("lp2_online_tip")) {
+    Setting x;
+    x.label = "Online tip at the main menu";
+    x.key = "lp2_online_tip";
+    x.choices = on_off();  // 0 On, 1 Off
+    x.default_choice = 0;  // On
+    x.help = "A short notice when the main menu appears, once each time the game is opened: how to choose the gamertag "
+             "and the server for the online co-op";
     s.push_back(std::move(x));
   }
   // lp2-nx (2026-12-05, shader hold): holds the game at the frame boundary while an area's new shaders compile.
@@ -795,7 +933,7 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     x.choices = {C("OFF", "0", "0"), C("UP TO 1224", "1224", "1224"), C("UP TO 1428", "1428", "1428"),
                  C("UP TO 1581", "1581", "1581"), C("UP TO 1785", "1785", "1785")};
     x.default_choice = 2;  // UP TO 1428 (the user's setting = the default, 2026-12-10)
-    x.help = "THE CPU GOES UP TO THIS CLOCK WHEN ITS BUSIEST CORE IS AT 99 % LOAD FOR 1 S; EVERY 3 S THE LOAD IS CHECKED AGAIN AND "
+    x.help = "THE CPU GOES UP TO THIS CLOCK WHEN ITS BUSIEST CORE IS AT 90 % LOAD FOR 1 S; EVERY 3 S THE LOAD IS CHECKED AGAIN AND "
              "IT COMES BACK BY ITSELF AS SOON AS THE NORMAL CLOCK WOULD BE ENOUGH (MORE HEAT AND BATTERY ONLY WHILE IT IS NEEDED). OFF = THE PORT NEVER TOUCHES THE CPU CLOCK. IF SYS-CLK OR HORIZONOC "
              "ALREADY SETS A CLOCK FOR THIS GAME, LEAVE IT OFF. APPLIES LIVE.";
     s.push_back(std::move(x));
@@ -831,19 +969,22 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   if (g_game_rows)  // banjo-nx (2026-11-19): the game's own rows (game_menu.h)
     g_game_rows(s, g_lang, file);
   // lp2-nx t58 (2026-12-14): the dead Akrid test (English only, diagnostic; not kept in the file).
+#ifdef LP2_DIAG_MENU  // lp2-nx t103 (2026-12-31): a diagnostic, not in a release's menu
   if (rex::cvar::GetFlagInfo("lp2_diag_akrid_burn")) {
     Setting x;
     x.label = "AKRID BURN TEST";
     x.key = "lp2_diag_akrid_burn";
     x.choices = {C(kOff, "0", "0"), C("ALL BURNT", "1", "1"), C("NONE BURNT", "2", "2"),
-                 C("BURNT NO TEXTURE", "3", "3"), C("BURNT NO GLOW", "4", "4")};
-    x.default_choice = 2;
+                 C("NONE, JUNGLE ONLY", "3", "3"), C("NONE, NO DISCARD", "4", "4"), C("NO REFLECTION", "5", "5"),
+                 C("NO SUN", "6", "6"), C("NO GLOW MAP", "7", "7")};
+    x.default_choice = 3;  // lp2-nx t101 (2026-12-30): as published in v1.2.2 (the cvar's default, draw.cpp)
     x.always_in_file = false;
-    x.help = "DIAGNOSTIC FOR THE WHITE DEAD AKRID. ALL BURNT: THE BURN EFFECT ON EVERY PIXEL OF ITS SHADER. NONE BURNT: "
-             "ON NO PIXEL. BURNT NO TEXTURE / NO GLOW: ALL BURNT WITHOUT ONE OF ITS TWO PARTS. LOOK AT A DEAD AKRID WITH "
-             "EACH, THEN SET IT BACK TO OFF. LIVE.";
+    x.help = "DIAGNOSTIC FOR THE DEAD AKRIDS. NONE BURNT: NO BURN EFFECT IN ANY OF THE GAME'S SHADERS. JUNGLE ONLY: AS IN "
+             "V1.2.2. THE LAST FOUR ACT ON THE JUNGLE AKRID ONLY. LOOK AT A DEAD AKRID WITH EACH, THEN SET IT BACK TO "
+             "NONE, JUNGLE ONLY (THE DEFAULT). LIVE.";
     s.push_back(std::move(x));
   }
+#endif
   // lp2-nx t60 (2026-12-15): the CPU profile (stack sampling) live, for the localized copies; not kept in the file.
   if (rex::cvar::GetFlagInfo("switch_profile_stacks")) {
     Setting x;
@@ -920,6 +1061,7 @@ std::vector<Setting> MakeSettings(const std::string& file) {
                        "PRESS A TWICE. SAVED WHEN THE MENU CLOSES; * ROWS APPLY AFTER A RESTART.";
     s.push_back(std::move(x));
   }
+  ZhApply(s);
   return s;
 }
 
@@ -1022,11 +1164,48 @@ bool TabHidden(int i) { return i >= 2 + kLocalPlayers && i <= 5; }
 std::string TabName(int i) {
   if (i == 0) return Tr(T_TAB_SETTINGS);
   if (i == 1) return Tr(T_TAB_ACHIEVEMENTS);
-  if (i == 6) return "Profile";  // lp2-nx t52: kProfile (English only, as LP3 t73)
+  if (i == 6) return MenuIsZh() ? kMenuZhTabProfile : "Profile";  // lp2-nx t52: kProfile (as LP3 t73); t101: Chinese too
   return TrD(T_TAB_CONTROLS, i - 1);
 }
 
 }  // namespace
+
+void RecoverConfigFile(const std::filesystem::path& path) {
+  const std::filesystem::path temporary = Beside(path, kSaveTmp), old = Beside(path, kSaveOld);
+  std::error_code ec;
+  const std::filesystem::file_type type = std::filesystem::status(path, ec).type();
+  if (type != std::filesystem::file_type::not_found) {
+    if (type != std::filesystem::file_type::regular)
+      return;  // the card did not answer: touch nothing
+    std::filesystem::remove(temporary, ec);
+    std::filesystem::remove(old, ec);
+    return;
+  }
+  bool recovered = false;
+  // The save cut short, else the file it replaced. lp2-nx t101 (2026-12-30, diff review a B2): else that file as it is, even
+  // with an error in it: it is the player's own, only renamed, and can be repaired (the start screen names the line).
+  for (int pass = 0; pass < 3 && !recovered; ++pass) {
+    const std::filesystem::path& from = pass == 0 ? temporary : old;
+    if (pass < 2) {
+      if (!WholeConfigFile(from))
+        continue;
+    } else {
+      std::error_code size_ec;
+      const auto size = std::filesystem::file_size(from, size_ec);
+      if (size_ec || size == 0)
+        continue;
+    }
+    ec.clear();
+    std::filesystem::rename(from, path, ec);
+    g_config_recovered = path.string() + " was missing, " + (ec ? "NOT recovered from " : "recovered from ") + from.string();
+    std::fprintf(stderr, "%s\n", g_config_recovered.c_str());
+    recovered = !ec;
+  }
+  if (recovered) {
+    std::filesystem::remove(temporary, ec);
+    std::filesystem::remove(old, ec);
+  }
+}
 
 const char* GameMenuText(int id) { return Tr(id); }  // banjo-nx (2026-11-19): game_menu.h
 std::vector<GameMenuDialog::Setting> GameMenuSettingsRows(int language_row, const std::string& file) {
@@ -1039,6 +1218,32 @@ std::vector<GameMenuDialog::Setting> GameMenuSettingsRows(int language_row, cons
 std::string GameMenuCurrentRaw(const GameMenuDialog::Setting& s) { return CurrentRaw(s); }
 
 // ---- Fonts ----------------------------------------------------------------------------------------------------------
+
+int g_tip_row = 0;  // lp2-nx t103: lp2::tip::kTexts' row the fonts were made for (AddGameMenuFonts)
+
+// lp2-nx t103 (2026-12-31, the user: a notice about the online mode at the main menu): a panel at the top right, in the
+// menu's colours and smaller font, three paragraphs. No window and no input: the foreground draw list. UI thread, inside
+// a frame (lp2_overlay.h's OnDraw).
+void DrawOnlineTip(ImGuiIO& io, float alpha) {
+  PickTextFont(io);
+  if (!g_text_font || alpha <= 0.0f)
+    return;
+  const lp2::tip::Text& t = lp2::tip::kTexts[g_tip_row];
+  const float w = io.DisplaySize.x * 0.46f, pad = g_text_size * 0.75f, gap = g_text_size * 0.45f, wrap = w - 2.0f * pad;
+  const ImVec2 s0 = TextSize(t.title, wrap), s1 = TextSize(t.line1, wrap), s2 = TextSize(t.line2, wrap);
+  const float h = pad * 2.0f + s0.y + gap + s1.y + gap + s2.y;
+  const ImVec2 a(io.DisplaySize.x * 0.97f - w, io.DisplaySize.y * 0.17f), b(a.x + w, a.y + h);
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  const float round = g_text_size * 0.35f;
+  dl->AddRectFilled(a, b, U32(kBlack, 0.92f * alpha), round);
+  dl->AddRect(a, b, U32(kAccent, alpha), round, 0, std::max(1.0f, io.DisplaySize.y / 720.0f * 1.5f));
+  float y = a.y + pad;
+  dl->AddText(g_text_font, g_text_size, ImVec2(a.x + pad, y), U32(kAccent, alpha), t.title, nullptr, wrap);
+  y += s0.y + gap;
+  dl->AddText(g_text_font, g_text_size, ImVec2(a.x + pad, y), U32(kText, alpha), t.line1, nullptr, wrap);
+  y += s1.y + gap;
+  dl->AddText(g_text_font, g_text_size, ImVec2(a.x + pad, y), U32(kText, alpha), t.line2, nullptr, wrap);
+}
 
 void AddGameMenuFonts(ImFontAtlas* atlas) {
   if (!atlas)
@@ -1061,10 +1266,28 @@ void AddGameMenuFonts(ImFontAtlas* atlas) {
         builder.AddText(kMenuTextTable[lang][i]);
     for (const char* n : kMenuLanguageNames)
       builder.AddText(n);
+    {  // lp2-nx t103 (2026-12-31): the online notice's characters, in this row (lp2_online_tip.h)
+      g_tip_row = lang >= 0 && lang < lp2::tip::kRows ? lang : 0;
+      const lp2::tip::Text& tip = lp2::tip::kTexts[g_tip_row];
+      builder.AddText(tip.title);
+      builder.AddText(tip.line1);
+      builder.AddText(tip.line2);
+    }
     if (lang == 8)
       builder.AddRanges(atlas->GetGlyphRangesJapanese());
-    if (lang == 10 || lang == 11)
-      builder.AddRanges(atlas->GetGlyphRangesChineseSimplifiedCommon());
+    // lp2-nx t100 (2026-12-30): Chinese, only the characters the menu's own texts use (the table's row above and
+    // game_menu_zh.h), not the 2500 common ones: the game's achievements have no Chinese, and that set made an atlas
+    // of thousands of glyphs twice (a player's photo of the menu: every letter a block).
+    if (lang == 10 || lang == 11) {
+      for (const MenuZhRow& z : kMenuZhRows) {
+        builder.AddText(z.zh_label);
+        if (z.zh_help)
+          builder.AddText(z.zh_help);
+      }
+      for (const char* text : kMenuZhTexts)  // lp2-nx t101
+        builder.AddText(text);
+      builder.AddText("Chinese 中文");
+    }
     s_ranges.clear();
     builder.BuildRanges(&s_ranges);
     g_cjk_sizes_once = lang >= 8;
@@ -1147,6 +1370,8 @@ GameMenuDialog::GameMenuDialog(rex::ui::ImGuiDrawer* drawer, std::filesystem::pa
       immediate_drawer_(std::move(immediate_drawer)) {
   rex::ui::RegisterBind("bind_game_menu", "F8", "Open or close the game menu (+ and - together on the Switch)",
                         [this] { Toggle(); });
+  if (!g_config_recovered.empty())  // lp2-nx t101 (review audio-ui #4)
+    REXLOG_WARN("game menu: {}", g_config_recovered);
 }
 
 GameMenuDialog::~GameMenuDialog() {
@@ -1194,6 +1419,11 @@ void GameMenuDialog::BeginClose() {
 
 int GameMenuDialog::UiLanguage() const {
   uint32_t lang = rex::system::EffectiveLanguage();
+  // lp2-nx t100 (2026-12-30): Chinese stays Chinese. The game's own data has no Chinese (the Chinese pack replaces its
+  // files), so the check below gave English: an English menu drawn with the Chinese font set (a player's photo: every
+  // letter a block). 8 Traditional, 10 Simplified.
+  if (lang == 8 || lang == 10)
+    return RowOfXLanguage(lang);
   rex::Runtime* runtime = runtime_ ? runtime_() : nullptr;
   if (runtime && runtime->kernel_state()) {
     const auto db = runtime->kernel_state()->title_xdbf();
@@ -1260,21 +1490,21 @@ void GameMenuDialog::Change(Setting& s, int step) {
     const bool factory = s.key == kFactoryKey;
     const std::map<std::string, std::string> padrao =
         factory ? std::map<std::string, std::string>{} : ReadPadrao(config_path_.parent_path() / "lp2_padrao.toml");
-    int changed = 0;
+    int changed = 0, from_padrao = 0;
     auto restore = [&](Setting& b) {
       if (IsAction(b))
         return;
       int target = b.default_choice;  // the controls: their Default row
       if (b.key.rfind("input_p", 0) != 0) {
-        const auto from_file = padrao.find(b.key);
-        const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(b.key);
-        const std::string raw = from_file != padrao.end() ? from_file->second
-                                : info                    ? info->default_value
-                                                          : std::string();
-        target = FindChoice(b, raw);
-        if (target < 0) {
-          REXLOG_WARN("game menu: restore {}: \"{}\" is none of the row's values, left as it is", b.key, raw);
-          return;
+        // lp2-nx t101 (2026-12-30, review audio-ui #1): else default_choice, the release's value (was the C++ default).
+        if (const auto from_file = padrao.find(b.key); from_file != padrao.end()) {
+          target = FindChoice(b, from_file->second);
+          if (target < 0) {
+            REXLOG_WARN("game menu: restore {}: \"{}\" is none of the row's values, left as it is", b.key,
+                        from_file->second);
+            return;
+          }
+          ++from_padrao;
         }
       }
       if (b.value == target)
@@ -1291,7 +1521,8 @@ void GameMenuDialog::Change(Setting& s, int step) {
       for (Setting& b : player)
         restore(b);
     g_restore_done = &s;
-    REXLOG_INFO("game menu: {}: {} setting(s) changed", factory ? "factory settings" : "restore defaults", changed);
+    REXLOG_INFO("game menu: {}: {} setting(s) changed ({} row(s) from lp2_padrao.toml)",
+                factory ? "factory settings" : "restore defaults", changed, from_padrao);
     return;
   }
   g_restore_confirm = g_restore_done = nullptr;
@@ -1405,6 +1636,8 @@ void GameMenuDialog::Apply(Setting& s) {
 #if REX_PLATFORM_SWITCH
   if (s.key == "switch_profile_stacks")  // lp2-nx t61: the sampler reads this flag, not the cvar (no registry lock)
     RexSwitchPerfSetStacks(c.raw == "true");
+  if (s.key == "log_level")  // lp2-nx t101 (review audio-ui #9): the 10 s reports start and stop with the log, live
+    RexSwitchPerfSetReports(c.raw == "info");
 #endif
 #if REX_PLATFORM_SWITCH
   if (s.key.rfind("input_p", 0) == 0)
@@ -1414,10 +1647,12 @@ void GameMenuDialog::Apply(Setting& s) {
 
 void GameMenuDialog::Save() {
   std::vector<FileEdit> edits;
+  std::vector<Setting*> written;
   auto collect = [&](Setting& s) {
     if (!s.dirty || IsAction(s) || s.value < 0)
       return;
     s.dirty = false;
+    written.push_back(&s);
     FileEdit e;
     e.key = s.key;
     if (!s.always_in_file && s.value == s.default_choice)
@@ -1444,6 +1679,9 @@ void GameMenuDialog::Save() {
   if (edits.empty())
     return;
   const bool ok = UpdateConfigFile(config_path_, edits);
+  if (!ok)  // lp2-nx t101 (review audio-ui #4): the file is as it was; the next close of the menu tries again
+    for (Setting* s : written)
+      s->dirty = true;
   REXLOG_INFO("game menu: {} setting(s) written to {}{}", edits.size(), config_path_.string(), ok ? "" : ": FAILED");
 #if REX_PLATFORM_SWITCH
   // The four-core option's file at once (the forwarder's NPDM), so the next start has the cores it says.
@@ -1790,11 +2028,12 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     if (&s == g_restore_confirm && !sel)
       g_restore_confirm = nullptr;  // lp2-nx (2026-12-06, as LP3): moved away, the restore is cancelled
     if (&s == g_restore_confirm) {
-      value = "PRESS A AGAIN TO CONFIRM";
+      value = ZhOr("PRESS A AGAIN TO CONFIRM", kMenuZhConfirm);
     } else if (&s == g_restore_done) {
-      value = "DONE (SAVED ON CLOSE)";
+      value = ZhOr("DONE (SAVED ON CLOSE)", kMenuZhDone);
     } else if (s.key == kGamertagKey && !g_gamertag_refused.empty()) {
-      value = "NOT VALID: " + g_gamertag_refused;  // lp3-nx t73: Xenia's rule refused it; the old name stays
+      // lp3-nx t73: Xenia's rule refused it; the old name stays
+      value = std::string(ZhOr("NOT VALID: ", kMenuZhNotValid)) + g_gamertag_refused;
     } else if (IsAction(s)) {
       value = s.choices[0].label;
     } else if (s.value < 0) {
@@ -1809,9 +2048,9 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
       if (!controls && s.value > 0 && (s.key == "lp2_cpu_boost_mhz" || s.key == "lp2_gpu_boost_mhz")) {
         const bool cpu = s.key == "lp2_cpu_boost_mhz";
         if (cpu ? lp2::clock::CpuPaused() : lp2::clock::GpuPaused())
-          value += " (PAUSED: ANOTHER TOOL)";
+          value += ZhOr(" (PAUSED: ANOTHER TOOL)", kMenuZhPaused);
         else if (cpu ? lp2::clock::CpuActive() : lp2::clock::GpuActive())
-          value += " (ACTIVE)";
+          value += ZhOr(" (ACTIVE)", kMenuZhActive);
       }
     }
     const bool pending = s.restart && s.value != s.running;
@@ -1876,10 +2115,11 @@ void GameMenuDialog::DrawServers() {
   const ImVec2 h = ImGui::GetCursorScreenPos();
   const float hy = h.y + (row_height_ - g_text_size) * 0.5f;
   const bool scanning = net::RelayScanning();
-  head->AddText(g_text_font, g_text_size, ImVec2(h.x + font, hy), U32(kAccent), scanning ? "SERVER (CHECKING...)" : "SERVER");
-  head->AddText(g_text_font, g_text_size, ImVec2(h.x + x_country, hy), U32(kAccent), "COUNTRY");
-  centred(head, h.x + x_ping, h.y, U32(kAccent), "PING");
-  centred(head, h.x + x_online, h.y, U32(kAccent), "ALL GAMES");
+  head->AddText(g_text_font, g_text_size, ImVec2(h.x + font, hy), U32(kAccent),
+                scanning ? ZhOr("SERVER (CHECKING...)", kMenuZhServerChecking) : ZhOr("SERVER", kMenuZhServer));
+  head->AddText(g_text_font, g_text_size, ImVec2(h.x + x_country, hy), U32(kAccent), ZhOr("COUNTRY", kMenuZhCountry));
+  centred(head, h.x + x_ping, h.y, U32(kAccent), ZhOr("PING", kMenuZhPing));
+  centred(head, h.x + x_online, h.y, U32(kAccent), ZhOr("ALL GAMES", kMenuZhAllGames));
   centred(head, h.x + x_lp2, h.y, U32(kAccent), "LP2");
   ImGui::Dummy(ImVec2(width, row_height_));
 
@@ -1918,15 +2158,18 @@ void GameMenuDialog::DrawServers() {
     const bool dead = server >= 0 && st.ping == net::RelayStatus::kNoAnswer;
     const ImU32 color = server == chosen ? U32(kPending) : U32(dead ? kTextDim : kText, dead ? 0.6f : 1.0f);
     const float ty = p.y + (row_height_ - g_text_size) * 0.5f;
-    std::string name = server < 0 ? std::string("OFF (LOCAL NETWORK)") : ServerHost(net::kRelayServers[server]);
+    std::string name = server < 0 ? std::string(ZhOr("OFF (LOCAL NETWORK)", kMenuZhOffLocal))
+                                  : ServerHost(net::kRelayServers[server]);
     if (server == chosen)
-      name += server < 0 ? "  < CHOSEN" : net::RelayConnected() ? "  < CONNECTED" : "  < CONNECTING...";
+      name += server < 0                ? ZhOr("  < CHOSEN", kMenuZhChosen)
+              : net::RelayConnected() ? ZhOr("  < CONNECTED", kMenuZhConnected)
+                                      : ZhOr("  < CONNECTING...", kMenuZhConnecting);
     dl->AddText(g_text_font, g_text_size, ImVec2(p.x + font, ty), color, name.c_str());
     if (server < 0)
       continue;
     dl->AddText(g_text_font, g_text_size, ImVec2(p.x + x_country, ty), color, net::kRelayServers[server].country);
     centred(dl, p.x + x_ping, p.y, st.ping > 200 ? U32(kWarn) : color,
-            st.ping >= 0 ? std::to_string(st.ping) + " ms" : dead ? "NO ANSWER" : "...");
+            st.ping >= 0 ? std::to_string(st.ping) + " ms" : dead ? ZhOr("NO ANSWER", kMenuZhNoAnswer) : "...");
     if (st.ping < 0)
       continue;
     centred(dl, p.x + x_online, p.y, color, st.online < 0 ? std::string("-") : std::to_string(st.online));
@@ -1996,7 +2239,7 @@ void GameMenuDialog::DrawAchievements() {
     const float left = p.x + pad * 2.6f, right = p.x + avail.x - pad * 2.6f;
     float y = p.y + font * 0.3f;
     char head[64];
-    std::snprintf(head, sizeof(head), "ACHIEVEMENT %d OF %d", sel_row + 1, int(list.size()));
+    std::snprintf(head, sizeof(head), ZhOr("ACHIEVEMENT %d OF %d", kMenuZhAchievementOf), sel_row + 1, int(list.size()));
     dl->AddText(ImVec2(left, y), U32(kAccent), head);
     y += font * 1.7f;
     const float icon = std::clamp(std::floor(font * (96.0f / 22.0f)), font * 2.0f, std::max(font * 2.0f, avail.y * 0.42f));
@@ -2015,7 +2258,7 @@ void GameMenuDialog::DrawAchievements() {
     const float line = font * 1.45f;
     dl->AddText(ImVec2(tx, y + ns.y + font * 0.25f), U32(got ? kAccent : kTextDim), score);
     dl->AddText(ImVec2(tx, y + ns.y + font * 0.25f + line), U32(got ? kAccent : kTextDim),
-                got ? Tr(A_UNLOCKED) : "LOCKED");
+                got ? Tr(A_UNLOCKED) : ZhOr("LOCKED", kMenuZhLocked));
     y += std::max(icon, ns.y + font * 0.25f + 2.0f * line) + font * 0.9f;
     const std::string& desc = got ? a.description : a.unachieved_description;
     dl->AddText(g_text_font, g_text_size, ImVec2(left, y), U32(kText, got ? 1.0f : 0.8f), desc.c_str(), nullptr, right - left);
@@ -2161,18 +2404,22 @@ void GameMenuDialog::DrawFooter(float height) {
   static const std::string kServersHelp =
       "PICK THE SAME SERVER AS YOUR FRIENDS; A LOWER PING IS BETTER. ALL GAMES: EVERYONE ON THE SERVER. LP2: CONSOLES WITH "
       "THIS PORT (THIS VERSION OR NEWER) CONNECTED THERE NOW, YOURS TOO. TAKEN AT ONCE: CHANGE IT OUTSIDE A ROOM";
+  static const std::string kServersHelpZh = kMenuZhServersHelp;
   if (server_list_)
-    help = &kServersHelp;
+    help = MenuIsZh() ? &kServersHelpZh : &kServersHelp;
   if (help && !help->empty())
     dl->AddText(g_text_font, g_text_size, ImVec2(p.x + font * 0.3f, p.y + font * 0.45f),
                 U32(warning ? kWarn : kTextDim), help->c_str(), nullptr, width - font * 0.6f);
   // The * note and the buttons, at the bottom.
   // lp2-nx (2026-12-10, t88): the Achievements tab's hints say A opens the card; in the card Left/Right and B (English only,
   // as the card's own texts).
-  const std::string keys_text = server_list_           ? std::string("A: choose   B: back   X/Y: check again   +: close")
-                                : tab_ != kAchievements ? std::string(kKeysList)
-                                : ach_card_           ? std::string("Left/Right: previous/next   B: back   L/R: tabs   +: close")
-                                                      : std::string(kKeysScroll) + "   A: details";
+  // lp2-nx t101 (2026-12-30): in Chinese too (game_menu_zh.h).
+  const bool zh = MenuIsZh();
+  const std::string keys_text =
+      server_list_            ? std::string(zh ? kMenuZhKeysServers : "A: choose   B: back   X/Y: check again   +: close")
+      : tab_ != kAchievements ? std::string(kKeysList)
+      : ach_card_ ? std::string(zh ? kMenuZhKeysCard : "Left/Right: previous/next   B: back   L/R: tabs   +: close")
+                  : std::string(kKeysScroll) + (zh ? kMenuZhKeysDetails : "   A: details");
   const char* keys = keys_text.c_str();
   // lp2-nx (2026-11-29, t50, like XMOW 0.1.35d: only (R) rows say they need a restart, the others apply live): the *
   // note only while the selected row is a * one.

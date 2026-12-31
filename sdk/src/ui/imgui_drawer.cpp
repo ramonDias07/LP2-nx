@@ -381,13 +381,28 @@ void ImGuiDrawer::SetupFontTexture() {
   if (font_texture_ || !immediate_drawer_) {
     return;
   }
+  // lp2-nx t101 (2026-12-30, review audio-ui #6): the CPU copy was freed after an earlier upload (below) and ImGui does not
+  // draw its glyphs again by itself: a new texture (another immediate drawer) needs the whole atlas made again.
   ImGuiIO& io = GetIO();
+  if (io.Fonts->IsBuilt() && io.Fonts->TexData && !io.Fonts->TexData->Pixels) {
+    RebuildFonts();
+    if (font_rebuild_) {
+      return;  // inside a frame: the next Draw does it
+    }
+  }
   unsigned char* pixels;
   int width, height;
   io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
   font_texture_ = immediate_drawer_->CreateTexture(width, height, ImmediateTextureFilter::kLinear,
                                                    true, reinterpret_cast<uint8_t*>(pixels));
   io.Fonts->TexID = reinterpret_cast<ImTextureID>(font_texture_.get());
+  // lp2-nx t101 (2026-12-30, review audio-ui #6): the drawers copy the pixels in CreateTexture, and with this backend (no
+  // ImGuiBackendFlags_RendererHasTextures) the atlas is locked in a frame, so no glyph is drawn into it later.
+  if (font_texture_ && !io.Fonts->Locked) {
+    io.Fonts->ClearTexData();
+    REXLOG_INFO("ImGuiDrawer: font atlas {}x{} uploaded, its CPU copy freed ({:.1f} MB)", width, height,
+                double(width) * height * 4 / 1048576.0);
+  }
 }
 
 void ImGuiDrawer::SetPresenter(Presenter* new_presenter) {

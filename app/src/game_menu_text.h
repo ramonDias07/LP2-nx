@@ -53,7 +53,8 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "The size of the 3D image in handheld mode while handheld dynamic resolution is off. Lower is faster; the HUD "
         "and text stay sharp.",
         "The size of the 3D image on the TV while docked dynamic resolution is off. Lower is faster; the HUD and text "
-        "are drawn at 1080p.",
+        "are drawn at 1080p. 900 and 1080 are experimental: the console can run out of video memory (black frames, "
+        "flicker).",
         "Controller vibration.",
         "Edge smoothing on the 3D image after the game's own picture (costs a little GPU time).",
         "The game's own edge smoothing: smoother edges, a lower frame rate (4x: about 9 % lower than Off).",

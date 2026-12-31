@@ -12,6 +12,7 @@
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
 #include "startup_trace.h"
+#include "write_notes.h"  // lp2-nx t101
 
 #include <rex/filesystem.h>
 #include <rex/filesystem/device.h>
@@ -439,6 +440,7 @@ bool HostPathEntry::Truncate() {
   if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
     return false;
   }
+  ForgetWriteNotes(host_path_);  // lp2-nx t101 (review kernel-io #1): the file starts again from nothing
 #if REX_PLATFORM_SWITCH
   // Port 203 (sims3-nx's): a file that is already open is truncated through its one Horizon handle.
   if (rex::filesystem::TruncateOpenFile(host_path_)) {
@@ -460,6 +462,7 @@ bool HostPathEntry::Truncate() {
 std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view name,
                                                           uint32_t attributes) {
   auto full_path = host_path_ / rex::to_path(name);
+  ForgetWriteNotes(full_path);  // lp2-nx t101 (review kernel-io #1): notes of an older file of that name
   if (attributes & kFileAttributeDirectory) {
     // sasrt-nx: the overload without an error code throws on an SD error, and nothing above catches it.
     std::error_code ec;
@@ -483,6 +486,7 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
 
 bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   auto full_path = host_path_ / rex::to_path(entry->name());
+  ForgetWriteNotes(full_path);  // lp2-nx t101 (review kernel-io #1)
   std::error_code ec;  // avoid exception on remove/remove_all failure
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
@@ -509,6 +513,7 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
     return X_STATUS_ACCESS_DENIED;
   }
 
+  NoteRenamed(host_path_, new_host_path);  // lp2-nx t101 (review kernel-io #1)
   host_path_ = new_host_path;
   return X_STATUS_SUCCESS;
 }

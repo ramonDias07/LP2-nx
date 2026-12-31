@@ -370,7 +370,8 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   const float gain = GetOutputGain();
   uint32_t frames_mixed = 0;
   uint32_t frames_missing = 0;
-  if (!g_output_hold.load(std::memory_order_relaxed)) {
+  const bool hold = g_output_hold.load(std::memory_order_relaxed);
+  if (!hold) {
     std::lock_guard<std::mutex> guard(drivers_mutex_);
     for (uint32_t frame = 0; frame < kFramesPerBuffer; ++frame) {
       float* out = output.mix.data() + frame * SwitchAudioDriver::kChannelSamples * 2;
@@ -382,6 +383,29 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
         } else {
           ++frames_missing;
         }
+      }
+    }
+  }
+  {
+    // lp2-nx t101 (2026-12-30, review audio-ui #5): how soon the sound is back after a hold, one line for each. (The
+    // output thread is the only caller.)
+    constexpr uint32_t kSecond = 48000 / (kFramesPerBuffer * SwitchAudioDriver::kChannelSamples) + 1;
+    static bool held = false;
+    static uint32_t left = 0, total = 0, missing = 0;
+    if (hold) {
+      held = true;
+      left = 0;
+    } else {
+      if (held) {
+        held = false;
+        left = kSecond;
+        total = missing = 0;
+      }
+      if (left) {
+        total += frames_mixed + frames_missing;
+        missing += frames_missing;
+        if (--left == 0 && total)
+          REXLOG_INFO("[audio] first second after a hold: {} of {} frames missing (5.3 ms each)", missing, total);
       }
     }
   }

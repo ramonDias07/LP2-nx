@@ -2,6 +2,7 @@
  * @file    gpu/render/draw.cpp
  */
 #include "renut_engine/gpu/render/draw.h"
+#include "lp2_burn_shaders.h"  // lp2-nx t99
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/gpu/render/smaa.h"
@@ -156,11 +157,14 @@ REXCVAR_DEFINE_STRING(lp2_renut_diag_skip_ps, "", "Banjo/Renut",
 // |worldpos - c9.xyz|) / c12.x), burnt = 0.15 diffuse + 0.85 (slot2 + c11)). 1 = c9.w huge (every pixel burnt), 2 = c9.w
 // very negative (no pixel burnt), for that shader's draws only, live: brown at 1 = the burnt path works and the
 // Switch's fade is ~0 (the distance); white at 1 = the burnt path itself.
-REXCVAR_DEFINE_INT32(lp2_diag_akrid_burn, 2, "Banjo/Renut",
-                     "Diagnostic (menu AKRID BURN TEST): 0 off; 1 the burn sphere shader (ps 2202BBEA097D0546) sees "
-                     "every pixel inside its sphere (all burnt); 2 none inside (no burn); 3 all burnt without the burnt "
-                     "texture term (c13.y 0); 4 all burnt without the glow colour (c11 0). Logs the game's c9-c13. Live.")
-    .range(0, 4);
+// lp2-nx t101 (2026-12-30, review gpu-draw #6): 3 by default, v1.2.2's picture (2, every burn shader, was t99's test).
+REXCVAR_DEFINE_INT32(lp2_diag_akrid_burn, 0, "Banjo/Renut",  // lp2-nx t103 (2026-12-31): 0, the game's own effect (teste120)
+                     "Diagnostic (menu AKRID BURN TEST), live: 0 off; 1 every pixel inside the burn sphere; 2 none, in all "
+                     "the shaders with the sphere (lp2_burn_shaders.h); 3 none, only in ps 2202BBEA097D0546 (v1.2.2, the "
+                     "default). For that shader alone: 4 none, without its discard (c14.x 0); 5 no reflection (c6.w 0); 6 "
+                     "no sun (c28 0); 7 no glow map (c8 0). Logs its c0-c29 at each change of mode and, in 1 and 2, each "
+                     "burn shader the game uses.")
+    .range(0, 7);
 REXCVAR_DEFINE_STRING(lp2_renut_diag_const_ps, "", "Banjo/Renut",
                       "Diagnostic: in the draw log's frames (lp2_renut_diag_drawlog_on_capture, "
                       "banjo_renut_diag_draw_log_s), the draws of these pixel shaders (hex hashes, comma-separated) "
@@ -452,6 +456,28 @@ REXCVAR_DEFINE_BOOL(banjo_renut_stream_second_sighting, true, "Banjo/Enhancement
                     "the entry of a range whose bytes were new at three kicks in a row and that has no copy (the game "
                     "rewrites its sprite buffers in place: those ranges are never cached), and gives it no new entry "
                     "while its mark holds. Exact. In-run A/B target 71")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// lp2-nx t101 (2026-12-30, review gpu-draw #2): see TrackIndices, IdleWalkStep and DropReplacedRanges.
+REXCVAR_DEFINE_BOOL(lp2_index_second_sighting, true, "Banjo/Renut",
+                    "An index range's cache entry is made when a draw reads that range in a later frame than its first, as "
+                    "the vertex ranges' (banjo_renut_stream_second_sighting), and one with no copy goes after 120 frames "
+                    "unused. LP2 held up to 146,627 index ranges, nearly all with no use past a frame or two, and the "
+                    "passes over the cache walked them all. The same pixels. false: an entry at the first sighting, kept "
+                    "for the whole idle time. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(lp2_stream_walk_frames, 60, "Banjo/Renut",
+                     "The stream and index caches' idle pass is spread over this many frames (15 at most while memory is "
+                     "short), and the replaced ranges' pass over its own period (16 or 4 frames), instead of walking every "
+                     "entry in one frame. The same pixels. 1: each pass in one frame, as before. Read at start")
+    .range(1, 60)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// lp2-nx t101 (2026-12-30, review gpu-draw #4): see IdleWalkStep's drain.
+REXCVAR_DEFINE_INT32(lp2_stream_drain_whole_frames, 150, "Banjo/Renut",
+                     "The stream cache's drain (sasrt_stream_cache_drain) also drops the drained chunk's whole-buffer "
+                     "copies no draw used for this many frames: one small whole copy kept a 32 MB chunk from going back. "
+                     "Made again from guest memory when drawn: the same pixels. 0: whole copies stay, as before. Read at "
+                     "start")
+    .range(0, 3600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // bangaio-nx (2026-10-29): see QuadIndexBuffer.
 REXCVAR_DEFINE_BOOL(banjo_renut_quad_indices, true, "Banjo/Enhancements",
@@ -3644,11 +3670,16 @@ struct FloatConstants {
   }
 };
 
-// lp2-nx t58 (2026-12-14): lp2_diag_akrid_burn (see its definition). For the burn sphere's draws, a copy of the draw's
-// pixel constants with c9.w replaced, untracked (no replay, no dirty mask), so the push/upload compares it whole; the
-// copy is what the bound state then holds, and the next draw's tracked compare would trust it: the bound trackers'
-// replay is cleared after the swap so that draw compares whole too. Anything else: the constants as they are.
-static const FloatConstants *Lp2AkridBurnConstants(const FloatConstants &constants, uint64_t ps_hash);
+// lp2-nx t58 (2026-12-14): lp2_diag_akrid_burn (see its definition). For the burn sphere's draws, the draw's pixel
+// constants with a register or two replaced; anything else: the constants as they are.
+// lp2-nx t101 (2026-12-30, review gpu-draw #6): t58 copied all 256 registers at each such draw and dropped the trackers'
+// replay, so this draw and the next compared every group. Now the changed groups alone are copied (64 bytes each) and
+// named in the group table FloatConstants::Register reads first: every other group, the ones the push may add between two
+// runs included, is still the draw's own. The tracking stays: the changed groups are taken out of 'last''s held registers
+// here (so this draw's push looks at them), and the caller does it again after its push or upload (Lp2ForgetGroups with
+// 'changed'), so the next draw compares them with the game's values.
+static const FloatConstants *Lp2AkridBurnConstants(const FloatConstants &constants, uint64_t ps_hash,
+                                                   ConstantUpload &last, uint64_t &changed);
 
 FloatConstants DrawFloatConstants(const u8 *state, const ReplayConstants *replay, bool pixel) {
   FloatConstants c;
@@ -3678,41 +3709,102 @@ static void Lp2PutGuestFloat(u8 *reg, u32 lane, float f) {
   bits = __builtin_bswap32(bits);
   std::memcpy(reg + lane * 4, &bits, 4);
 }
-static const FloatConstants *Lp2AkridBurnConstants(const FloatConstants &constants, uint64_t ps_hash) {
-  if (ps_hash != 0x2202BBEA097D0546ull) [[likely]]
-    return &constants;
+// lp2-nx t99: the sphere's register of a burn shader, or -1. A one-bit filter first: this runs for every draw.
+static int Lp2BurnSphere(uint64_t ps_hash) {
+  constexpr u32 kCount = u32(sizeof(kLp2BurnShaders) / sizeof(kLp2BurnShaders[0]));
+  static constexpr auto filter = [] {
+    std::array<u64, 256> bits{};
+    for (const Lp2BurnShader &b : kLp2BurnShaders)
+      bits[(b.hash >> 6) & 255u] |= 1ull << (b.hash & 63u);
+    return bits;
+  }();
+  if (!((filter[(ps_hash >> 6) & 255u] >> (ps_hash & 63u)) & 1u)) [[likely]]
+    return -1;
+  u32 lo = 0, hi = kCount;
+  while (lo < hi) {
+    const u32 mid = (lo + hi) / 2;
+    if (kLp2BurnShaders[mid].hash < ps_hash)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo == kCount || kLp2BurnShaders[lo].hash != ps_hash)
+    return -1;
+  static std::array<bool, kCount> seen{};  // log only: which variants the game switches between
+  if (!seen[lo]) {
+    seen[lo] = true;
+    RGPU_INFO("[lp2 akrid] burn shader {:016X} first used (sphere c{})", ps_hash, u32(kLp2BurnShaders[lo].sphere));
+  }
+  return kLp2BurnShaders[lo].sphere;
+}
+static uint64_t g_lp2_burn_draws = 0;  // draws with replaced constants, the stream cache line's (IdleWalkReport)
+// The groups (bit 63 - group) out of a model's held registers: the next draw that reads them compares or uploads them.
+static void Lp2ForgetGroups(ConstantUpload &last, uint64_t groups) {
+  for (; groups; groups &= groups - 1) {
+    const u32 group = 63 - u32(std::countr_zero(groups));
+    last.valid[group / 8] &= ~(0xFu << (group % 8 * 4));
+  }
+}
+static const FloatConstants *Lp2AkridBurnConstants(const FloatConstants &constants, uint64_t ps_hash,
+                                                   ConstantUpload &last, uint64_t &changed) {
+  changed = 0;
+  const bool jungle = ps_hash == 0x2202BBEA097D0546ull;
   const int32_t mode = REXCVAR_GET(lp2_diag_akrid_burn);
-  // lp2-nx t59: the game's own c9-c13 (sphere, edge colour, glow colour, fade, mix weights) once per mode change and
-  // every 600th draw of this shader, so a log shows what the burnt branch got while the Akrid looked white.
-  static int32_t logged = -1;
-  static u32 seen = 0;
-  if (logged != mode || (++seen % 600u) == 0u) {
-    logged = mode;
-    for (u32 r = 9; r <= 13; ++r) {
-      const u8 *g = constants.Register(r);
-      RGPU_INFO("[lp2 akrid] mode {} game c{} = {} {} {} {}", mode, r, Lp2GuestFloat(g, 0), Lp2GuestFloat(g, 1),
-                Lp2GuestFloat(g, 2), Lp2GuestFloat(g, 3));
+  if (!jungle && mode != 1 && mode != 2) [[likely]]
+    return &constants;  // the modes for the jungle's shader alone: nothing looked up for the others
+  const int sphere = Lp2BurnSphere(ps_hash);
+  if (sphere < 0) [[likely]]
+    return &constants;
+  if (jungle) {
+    // the game's own constants, once per mode change
+    static int32_t logged = -1;
+    if (logged != mode) {
+      logged = mode;
+      for (u32 r = 0; r < 30; ++r) {
+        const u8 *g = constants.Register(r);
+        RGPU_INFO("[lp2 akrid] mode {} game c{} = {} {} {} {}", mode, r, Lp2GuestFloat(g, 0), Lp2GuestFloat(g, 1),
+                  Lp2GuestFloat(g, 2), Lp2GuestFloat(g, 3));
+      }
     }
   }
   if (!mode)
     return &constants;
-  alignas(16) static u8 regs[256 * 16];
+  constexpr u32 kGroupBytes = 64;  // kConstantGroupBytes, below
+  alignas(64) static u8 bytes[2][kGroupBytes];  // the changed groups: two at most (mode 4)
+  static const u8 *table[64];
   static FloatConstants copy;
-  for (u32 r = 0; r < 256; ++r)
-    std::memcpy(regs + r * 16, constants.Register(r), 16);
-  // 1 all burnt, 2 none, 3 all burnt without the burnt texture/glow term (c13.y = 0: the 15/85 mix becomes the
-  // diffuse alone), 4 all burnt without the glow colour (c11 = 0: the burnt texture alone).
-  Lp2PutGuestFloat(regs + 9 * 16, 3, mode == 2 ? -1.0e7f : 1.0e7f);
-  if (mode == 3)
-    Lp2PutGuestFloat(regs + 13 * 16, 1, 0.0f);
-  if (mode == 4)
+  copy = constants;
+  if (constants.groups)
+    std::memcpy(table, constants.groups, sizeof(table));
+  else
+    std::memset(table, 0, sizeof(table));
+  copy.groups = table;
+  u32 copied = 0;
+  const auto put = [&](u32 reg, u32 lanes, float value) {
+    const u32 group = reg / 4;
+    const uint64_t bit = uint64_t(1) << (63 - group);
+    u32 slot = copied - 1;  // a second register of the group copied last
+    if (!(changed & bit)) {
+      slot = copied++;
+      std::memcpy(bytes[slot], constants.Register(group * 4), kGroupBytes);
+      table[group] = bytes[slot];
+      changed |= bit;
+    }
     for (u32 l = 0; l < 4; ++l)
-      Lp2PutGuestFloat(regs + 11 * 16, l, 0.0f);
-  copy = FloatConstants{};
-  copy.state = regs;
-  // the bound trackers: whole compares from here (see the declaration)
-  g_bound.ps_constants.replay = 0;
-  g_bound.pushed_ps.replay = 0;
+      if ((lanes >> l) & 1)
+        Lp2PutGuestFloat(bytes[slot] + (reg % 4) * 16, l, value);
+  };
+  if (mode <= 4)
+    put(u32(sphere), 0x8u, mode == 1 ? 1.0e7f : -1.0e7f);
+  if (mode == 4)
+    put(14, 0x1u, 0.0f);
+  if (mode == 5)
+    put(6, 0x8u, 0.0f);
+  if (mode == 6 || mode == 7)
+    put(mode == 6 ? 28u : 8u, 0xFu, 0.0f);
+  copy.set |= changed;  // the draw's own groups (not the running device's): 'groups' names them
+  Lp2ForgetGroups(last, changed);
+  ++g_lp2_burn_draws;
   return &copy;
 }
 
@@ -6084,10 +6176,35 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
   return true;
 }
 
+// lp2-nx t101 (2026-12-30, review gpu-draw #2, lp2_index_second_sighting): the index ranges' own sightings (a table shared
+// with the vertex ranges would have the two kinds evict each other), and the counts of IdleWalkReport.
+RangeSightings g_index_sightings;
+uint64_t g_index_first_sightings = 0;
+inline bool IndexSecondSightingOn() {
+  static const bool on = REXCVAR_GET(lp2_index_second_sighting);
+  return on;
+}
+
 // After a draw read the range into g_indices: count how long it has held, and
 // give a range that has held long enough its persistent copy.
 void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
-  CachedIndices &c = g_index_memo.Get(g_index_cache, key, true)->second;
+  // lp2-nx t101 (2026-12-30, review gpu-draw #2): no entry, and no hash of the range, at its first sighting, as RangeEntry
+  // for the vertex ranges: this draw's indices are in the upload ring already.
+  IndexCache::value_type *entry;
+  if (IndexSecondSightingOn()) {
+    const size_t key_hash = IndexKeyHash{}(key);
+    entry = g_index_memo.Get(g_index_cache, key, key_hash, false);
+    if (!entry) {
+      if (!g_index_sightings.SeenBefore(key_hash, g_stream_cache_frame)) {
+        ++g_index_first_sightings;
+        return;
+      }
+      entry = g_index_memo.Make(g_index_cache, key, key_hash);
+    }
+  } else {
+    entry = g_index_memo.Get(g_index_cache, key, true);
+  }
+  CachedIndices &c = entry->second;
   c.last_used = g_stream_cache_frame;
   if (c.dynamic || c.copy || c.checked_frame == g_stream_cache_frame)
     return;
@@ -6908,9 +7025,11 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   return &e;
 }
 
-// The idle pass's share (StreamCacheFrameLocked): entries no draw used for 'idle_frames' go.
-void DropIdleFetchCopies(uint64_t idle_frames) {
-  for (FetchPoolEntry &e : g_fetch_pool) {
+// The idle pass's share (IdleWalkStep): entries no draw used for 'idle_frames' go.
+// lp2-nx t101 (2026-12-30, review gpu-draw #2): 'count' entries from 'at' on, a part of the table at each step.
+void DropIdleFetchCopies(uint64_t idle_frames, size_t &at, size_t count) {
+  for (; count && at < std::size(g_fetch_pool); ++at, --count) {
+    FetchPoolEntry &e = g_fetch_pool[at];
     if (e.copy && g_stream_cache_frame - e.last_used >= idle_frames) {
       DropFetchCopy(e);
       e = {};
@@ -6979,6 +7098,31 @@ void ClearWholeLast() {
   ++g_geometry_gen;  // (and geometry objects' answers)
 }
 
+// lp2-nx t101 (2026-12-30, review gpu-draw #5), counts only: the whole copies the idle pass dropped lately, by key hash, so
+// that a copy made again within kWholeRemadeFrames is counted under what dropped it (IdleWalkReport's line).
+enum WholeDropWhy : u32 { kDropIdle, kDropRefused, kDropHeapShort, kDropCritical, kDropDrain, kDropWhyCount };
+struct WholeDropNote {
+  uint64_t hash = 0, frame = 0;
+  u32 why = kDropIdle;
+};
+constexpr u32 kWholeDropBits = 10;
+constexpr uint64_t kWholeRemadeFrames = 600;
+WholeDropNote g_whole_drops[1u << kWholeDropBits];
+uint64_t g_whole_remade_bytes[kDropWhyCount] = {};
+uint64_t g_whole_refused = 0;  // of g_stream_cache_refused: whole copies
+WholeDropNote &WholeDropSlot(uint64_t hash) {
+  return g_whole_drops[(hash * 0x9E3779B97F4A7C15ull) >> (64 - kWholeDropBits)];
+}
+void NoteWholeDropped(uint64_t hash, u32 why) { WholeDropSlot(hash) = {hash, g_stream_cache_frame, why}; }
+void NoteWholeMade(uint64_t hash, u32 bytes) {
+  WholeDropNote &n = WholeDropSlot(hash);
+  if (!n.frame || n.hash != hash)
+    return;
+  if (g_stream_cache_frame - n.frame <= kWholeRemadeFrames)
+    g_whole_remade_bytes[n.why] += bytes;
+  n = {};
+}
+
 // kameo-nx (2026-11-04, console rc16 run, 3 fps in the big level): range copies reach the cache's limit first, because a
 // buffer written by the load can't have a whole copy yet, and a range copy needs only kStableFlushes kicks, which a split
 // frame gets through at once. Then the whole copies that would replace those ranges were refused, and the ranges, still
@@ -7007,6 +7151,7 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
   const u32 bytes = key.count * hs.host_stride;
   if (!WholeCopyFits(bytes)) {
     ++g_stream_cache_refused;
+    ++g_whole_refused;  // lp2-nx t101
     return WholeMiss<CachedStream>(kWhyStreamFull);
   }
   const PoolSpan copy = g_copy_pool.Allocate(bytes);
@@ -7023,6 +7168,7 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
   c.proven_flush = g_flush_serial;  // the cards held from whole_seen to now
   g_stream_cache_bytes += bytes;
   g_whole_bytes += bytes;
+  NoteWholeMade(StreamKeyHash{}(key), bytes);  // lp2-nx t101
   g_whole_spans.push_back({key.guest, key.guest + size_t(key.count) * key.stride, key.layout_hash, key.stream,
                            key.stride, g_stream_cache_frame});
   return &c;
@@ -7046,6 +7192,7 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
   const u32 bytes = u32(guest_bytes);
   if (!WholeCopyFits(bytes)) {
     ++g_stream_cache_refused;
+    ++g_whole_refused;  // lp2-nx t101
     return WholeMiss<CachedIndices>(kWhyIndexFull);
   }
   if (!ReadIndices(key.src, key.count, key.is32, key.endian))
@@ -7070,6 +7217,7 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
   c.proven_flush = g_flush_serial;
   g_stream_cache_bytes += bytes;
   g_whole_bytes += bytes;
+  NoteWholeMade(IndexKeyHash{}(key), bytes);  // lp2-nx t101
   g_whole_spans.push_back({key.src, key.src + guest_bytes, 0, 0x100u | key.endian, key.is32 ? 4u : 2u,
                            g_stream_cache_frame});
   return &c;
@@ -13405,9 +13553,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PushFloatConstants' tracked case), as if this draw were not there.
   if (ps || ab == 31) {
     const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
-    PushFloatConstants(cmd, *Lp2AkridBurnConstants(ps_constants, ps ? ps->hash : 0), ps_used, g_bound.pushed_ps,
-                       ps ? ps->entry : nullptr, g_pushed_buffers.address + kPushedFloatStride,
-                       ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));  // lp2-nx t58: the Akrid burn test
+    uint64_t burn_groups = 0;  // lp2-nx t58, t101: the Akrid burn test
+    const FloatConstants *const ps_burn =
+        Lp2AkridBurnConstants(ps_constants, ps ? ps->hash : 0, g_bound.pushed_ps, burn_groups);
+    PushFloatConstants(cmd, *ps_burn, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
+                       g_pushed_buffers.address + kPushedFloatStride,
+                       ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
+    if (burn_groups) [[unlikely]]
+      Lp2ForgetGroups(g_bound.pushed_ps, burn_groups);
   }
   g_bound.vs_constants.replay = 0;
   g_bound.ps_constants.replay = 0;
@@ -17000,7 +17153,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   constexpr bool pushed = false;
 #endif
   UploadAllocation vs_alloc, ps_alloc;
-  const FloatConstants *ps_used_constants = Lp2AkridBurnConstants(ps_constants, ps ? ps->hash : 0);  // lp2-nx t58
+  // lp2-nx t58, t101: the Akrid burn test, on the model this draw's constants go through.
+  ConstantUpload &ps_model = pushed ? g_bound.pushed_ps : g_bound.ps_constants;
+  uint64_t burn_groups = 0;
+  const FloatConstants *ps_used_constants =
+      Lp2AkridBurnConstants(ps_constants, ps ? ps->hash : 0, ps_model, burn_groups);
   if (pushed) {
 #if defined(PLUME_DEKO3D)
     plume::RenderCommandList *cmd = s.command_list;
@@ -17022,6 +17179,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_bound.pushed_vs.replay = 0;
     g_bound.pushed_ps.replay = 0;
   }
+  if (burn_groups) [[unlikely]]
+    Lp2ForgetGroups(ps_model, burn_groups);  // lp2-nx t101
   for (u32 i = 0; i < prefetch_stream_count; ++i) {  // banjo-nx (2026-10-23): see prefetch_streams
     g_stream_memo.PrefetchEntry(prefetch_streams[i]);
     PrefetchCards(prefetch_streams[i].guest, size_t(prefetch_streams[i].count) * prefetch_streams[i].stride);
@@ -18613,30 +18772,106 @@ void ForgetVertexDeclarationLocked(u32 declaration_va) {
   }
 }
 
+// lp2-nx t101 (2026-12-30, review gpu-draw #2): the two passes that walked every node of both caches in one frame (the idle
+// pass every 60 frames; DropReplacedRanges every 16, or 4 past the limit) go through the maps' buckets a part a frame. In
+// teste113's renut_008 146,627 index ranges and 42,963 streams made frames of 55-77 ms at multiples of 60 frames. A map
+// that grows meanwhile (its entries in other buckets) may hide an entry from one pass: the next one finds it.
+// The next 'count' buckets of 'map' from 'bucket' on, 'visit' for each entry (it erases none). True once past the last.
+template <typename Map, typename Visit>
+static bool WalkBuckets(Map &map, size_t &bucket, size_t count, Visit &&visit) {
+  const size_t total = map.bucket_count();
+  for (; count && bucket < total; ++bucket, --count) {
+    const auto end = map.end(bucket);
+    for (auto it = map.begin(bucket); it != end; ++it)
+      visit(*it);
+  }
+  return bucket >= total;
+}
+// The entries a step of a walk found, erased with their copies: each one's memo slot forgotten (a memo names an entry only
+// in the slot of its key's hash, so the memos need no Clear). Whole entries: the caller calls ClearWholeLast after it.
+// Returns the bytes dropped; the keys are emptied.
+static uint64_t EraseStreamEntries(std::vector<StreamKey> &keys) {
+  uint64_t bytes = 0;
+  for (const StreamKey &key : keys) {
+    const auto it = g_stream_cache.find(key);
+    if (it == g_stream_cache.end())
+      continue;
+    bytes += it->second.bytes;
+    DropCachedCopy(it->second);
+    g_stream_memo.Forget(StreamKeyHash{}(key), &*it);
+    g_stream_cache.erase(it);
+  }
+  keys.clear();
+  return bytes;
+}
+static uint64_t EraseIndexEntries(std::vector<IndexKey> &keys) {
+  uint64_t bytes = 0;
+  for (const IndexKey &key : keys) {
+    const auto it = g_index_cache.find(key);
+    if (it == g_index_cache.end())
+      continue;
+    bytes += it->second.bytes;
+    DropCachedIndices(it->second);
+    g_index_memo.Forget(IndexKeyHash{}(key), &*it);
+    g_index_cache.erase(it);
+  }
+  keys.clear();
+  return bytes;
+}
+static double MsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+static u32 StreamWalkFrames() {
+  static const u32 frames = u32(std::clamp(REXCVAR_GET(lp2_stream_walk_frames), 1, 60));
+  return frames;
+}
+
 // banjo-nx (2026-10-26): drops the range copies a whole copy made kWholeReplaceFrames ago or more holds (g_whole_spans),
 // those no draw used in the last kWholeReplaceFrames frames. One pass over the caches, only in a frame with such spans.
+// lp2-nx t101 (2026-12-30, review gpu-draw #2): the pass spread over its period (WalkBuckets): the spans ready at its start
+// are kept until it is through; the next pass starts at the next multiple of the period, with the spans ready then.
+struct ReplaceWalk {
+  std::vector<WholeSpan> spans;  // empty: no pass under way
+  size_t stream_bucket = 0, index_bucket = 0;
+  bool erased = false;
+  std::vector<StreamKey> streams, whole_streams;
+  std::vector<IndexKey> indices;
+  double longest_ms = 0.0;  // of its steps, IdleWalkReport's
+};
+static ReplaceWalk g_replace_walk;
 void DropReplacedRanges() {
-  if (g_whole_spans.empty() || g_stream_cache_frame - g_whole_spans.front().frame < kWholeReplaceFrames)
+  ReplaceWalk &walk = g_replace_walk;
+  std::vector<WholeSpan> &spans = walk.spans;
+  if (spans.empty() &&
+      (g_whole_spans.empty() || g_stream_cache_frame - g_whole_spans.front().frame < kWholeReplaceFrames))
     return;
   // kameo-nx (2026-11-04): every frame while past the limit (WholeCopyFits): 16 frames are 5 s at the 3 fps it is for.
   const bool over_limit = g_stream_cache_bytes > banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes);
-  if (!over_limit && g_stream_cache_frame % kWholeReplacePeriod &&
-      banjo::renut_gpu::g_ab_off_plain != 54)
-    return;  // banjo-nx (2026-10-28): kWholeReplacePeriod (A/B 54: every frame, as before)
+  // banjo-nx (2026-10-28): kWholeReplacePeriod (A/B 54: every frame, as before)
   // sasrt-nx (2026-11-20, sasrt_rt2_drop_throttle): over the limit, every 4th frame (Sonic Transformed's 4-player race
   // sat over it).
-  if (over_limit && g_stream_cache_frame % 4u != 0 && sasrt::gpu_round::On(sasrt::gpu_round::kRt2DropThrottle)) {
-    sasrt::gpu_round::Count(sasrt::gpu_round::kRt2DropThrottle);
-    return;
+  const bool throttled = over_limit && sasrt::gpu_round::On(sasrt::gpu_round::kRt2DropThrottle);
+  const u32 period = over_limit                                  ? (throttled ? 4u : 1u)
+                     : banjo::renut_gpu::g_ab_off_plain != 54 ? u32(kWholeReplacePeriod)
+                                                                 : 1u;
+  if (spans.empty()) {
+    if (g_stream_cache_frame % period) {
+      if (throttled)
+        sasrt::gpu_round::Count(sasrt::gpu_round::kRt2DropThrottle);
+      return;
+    }
+    if (over_limit)
+      sasrt::gpu_round::Count(sasrt::gpu_round::kRt2DropThrottle, 1, 1);  // passes over the limit (the line's /n)
+    const auto ready = std::find_if(g_whole_spans.begin(), g_whole_spans.end(), [](const WholeSpan &w) {
+      return g_stream_cache_frame - w.frame < kWholeReplaceFrames;
+    });
+    spans.assign(g_whole_spans.begin(), ready);
+    g_whole_spans.erase(g_whole_spans.begin(), ready);
+    std::sort(spans.begin(), spans.end(), [](const WholeSpan &a, const WholeSpan &b) { return a.lo < b.lo; });
+    walk.stream_bucket = walk.index_bucket = 0;
+    walk.erased = false;
   }
-  if (over_limit)
-    sasrt::gpu_round::Count(sasrt::gpu_round::kRt2DropThrottle, 1, 1);  // passes over the limit (the line's /n)
-  const auto ready = std::find_if(g_whole_spans.begin(), g_whole_spans.end(), [](const WholeSpan &w) {
-    return g_stream_cache_frame - w.frame < kWholeReplaceFrames;
-  });
-  std::vector<WholeSpan> spans(g_whole_spans.begin(), ready);
-  g_whole_spans.erase(g_whole_spans.begin(), ready);
-  std::sort(spans.begin(), spans.end(), [](const WholeSpan &a, const WholeSpan &b) { return a.lo < b.lo; });
+  const auto start = std::chrono::steady_clock::now();
   // The spans whose range holds [lo, hi) with the same layout, stream and stride (a whole copy itself excluded).
   const auto held = [&spans](const u8 *lo, const u8 *hi, uint64_t layout_hash, u32 stream, u32 stride) {
     auto it = std::upper_bound(spans.begin(), spans.end(), lo, [](const u8 *v, const WholeSpan &w) { return v < w.lo; });
@@ -18648,38 +18883,43 @@ void DropReplacedRanges() {
     }
     return false;
   };
-  uint64_t dropped = 0;
   const uint64_t frame = g_stream_cache_frame;
-  bool whole_gone = false;  // banjo-nx (2026-10-28): a whole entry among them (index ones never are: excluded below)
-  const size_t streams = std::erase_if(g_stream_cache, [&](auto &entry) {
-    const StreamKey &k = entry.first;
-    if (frame - entry.second.last_used < kWholeReplaceFrames ||
-        !held(k.guest, k.guest + size_t(k.count) * k.stride, k.layout_hash, k.stream, k.stride))
-      return false;
-    dropped += entry.second.bytes;
-    whole_gone |= entry.second.whole;
-    DropCachedCopy(entry.second);
-    return true;
-  });
-  const size_t indices = std::erase_if(g_index_cache, [&](auto &entry) {
-    const IndexKey &k = entry.first;
-    const u32 size = k.is32 ? 4u : 2u;
-    if (k.primitive == kWholeIndexPrimitive || frame - entry.second.last_used < kWholeReplaceFrames ||
-        !held(k.src, k.src + size_t(k.count) * size, 0, 0x100u | k.endian, size))
-      return false;
-    dropped += entry.second.bytes;
-    DropCachedIndices(entry.second);
-    return true;
-  });
-  if (streams || indices) {
-    g_stream_memo.Clear();  // they may hold the entries dropped
-    g_index_memo.Clear();
+  const u32 parts = StreamWalkFrames() > 1 ? period : 1u;
+  const bool streams_done = WalkBuckets(
+      g_stream_cache, walk.stream_bucket, g_stream_cache.bucket_count() / parts + 1, [&](StreamCache::value_type &entry) {
+        const StreamKey &k = entry.first;
+        if (frame - entry.second.last_used < kWholeReplaceFrames ||
+            !held(k.guest, k.guest + size_t(k.count) * k.stride, k.layout_hash, k.stream, k.stride))
+          return;
+        // Whole entries at the pass's end, together (each ClearWholeLast costs the next draws their answers).
+        (entry.second.whole ? walk.whole_streams : walk.streams).push_back(k);
+      });
+  const bool indices_done = WalkBuckets(
+      g_index_cache, walk.index_bucket, g_index_cache.bucket_count() / parts + 1, [&](IndexCache::value_type &entry) {
+        const IndexKey &k = entry.first;
+        const u32 size = k.is32 ? 4u : 2u;
+        if (k.primitive == kWholeIndexPrimitive || frame - entry.second.last_used < kWholeReplaceFrames ||
+            !held(k.src, k.src + size_t(k.count) * size, 0, 0x100u | k.endian, size))
+          return;
+        walk.indices.push_back(k);
+      });
+  walk.erased |= !walk.streams.empty() || !walk.indices.empty();
+  g_replaced_bytes += EraseStreamEntries(walk.streams) + EraseIndexEntries(walk.indices);
+  if (streams_done && indices_done) {
+    // A whole entry drawn since it was found stays.
+    std::erase_if(walk.whole_streams, [&](const StreamKey &key) {
+      const auto it = g_stream_cache.find(key);
+      return it == g_stream_cache.end() || frame - it->second.last_used < kWholeReplaceFrames;
+    });
+    const bool whole_gone = !walk.whole_streams.empty();
+    g_replaced_bytes += EraseStreamEntries(walk.whole_streams);
     // banjo-nx (2026-10-28, per-draw night): every answer voided only when a whole entry went (answers, mesh objects
     // and the last pointers hold whole entries alone).
-    if (whole_gone || banjo::renut_gpu::g_ab_off_plain == 60)
+    if (whole_gone || (walk.erased && banjo::renut_gpu::g_ab_off_plain == 60))
       ClearWholeLast();
+    spans.clear();
   }
-  g_replaced_bytes += dropped;
+  walk.longest_ms = std::max(walk.longest_ms, MsSince(start));
 }
 
 // bangaio-nx (2026-10-29, v5): the range entries TrackConvertedStream doomed since the last frame: erased, unless one
@@ -18735,6 +18975,254 @@ void AgeRanges() {
     head = 0;
   }
   g_range_age_head = head;
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-draw #2, #4, #5): the idle pass, a part a frame (WalkBuckets): it starts every 60
+// frames with the rules of that moment (IdleWalkStart) and takes lp2_stream_walk_frames frames, 15 at most while memory is
+// short. The whole entries it finds go together in its last frame, one ClearWholeLast for all of them.
+struct IdleWalk {
+  bool active = false;
+  uint64_t next_start = 60;  // g_stream_cache_frame
+  u32 parts = 1;
+  size_t stream_bucket = 0, index_bucket = 0, fetch_slot = 0;
+  uint64_t idle_frames = 0, plain_idle_frames = 0;  // the pass's idle time; without pressure
+  uint64_t refused = 0, dropped_bytes = 0;
+  bool pressure = false, erased = false;
+  u32 why = kDropIdle;  // what shortened the idle time (WholeDropWhy)
+  uint64_t drained_bytes = 0, drain_whole_bytes = 0;  // of the drained chunk: dropped; whole copies left in it
+  std::vector<StreamKey> streams, whole_streams;  // found: at this step; to go at the end
+  std::vector<IndexKey> indices, whole_indices;
+  double ms = 0.0, longest_ms = 0.0;
+  u32 steps = 0;
+};
+static IdleWalk g_idle_walk;
+// IdleWalkReport's counts since its last line.
+static uint64_t g_walk_refused = 0, g_index_ranges_forgotten = 0;
+static double g_walk_longest_ms = 0.0;
+
+static void IdleWalkStart(IdleWalk &w) {
+  // banjo-nx: banjo_renut_memory_policy's idle time (Renut's kStreamCacheIdleFrames without it), or under pressure
+  // (copies refused at the cap since the last pass, banjo_renut_stream_cache_pressure) kPressureIdleFrames.
+  uint64_t idle_frames = banjo::renut_gpu::StreamCacheIdleFrames(kStreamCacheIdleFrames);
+  w.plain_idle_frames = idle_frames;
+  w.refused = g_stream_cache_refused;
+  g_stream_cache_refused = 0;
+  g_walk_refused += w.refused;
+  // banjo-nx (2026-10-28, the heap): also when the heap is short (its room below 256 MB, as the prebuilt pipelines'
+  // rule): copies made again when needed are better than a heap that runs out (the d4 crash).
+  bool heap_short = false;
+#if defined(__SWITCH__)
+  {
+    const char *top = static_cast<const char *>(sbrk(0));
+    const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
+    heap_short = room < (uint64_t(256) << 20);
+  }
+#endif
+  w.pressure =
+      (w.refused || heap_short) && banjo::renut_gpu::StreamCachePressureOn() && idle_frames > kPressureIdleFrames;
+  w.why = kDropIdle;
+  if (w.pressure) {
+    idle_frames = kPressureIdleFrames;
+    w.why = w.refused ? kDropRefused : kDropHeapShort;
+  }
+  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): critical: the copies no draw read for 60 frames go (made
+  // again from guest memory when drawn)
+  const bool critical = banjo::renut_gpu::MemoryCritical();
+  if (critical && banjo::renut_gpu::StreamCachePressureOn() && idle_frames > 60) {
+    idle_frames = 60;
+    w.why = kDropCritical;
+  }
+  w.idle_frames = idle_frames;
+  w.parts = heap_short || critical ? std::min<u32>(StreamWalkFrames(), 15u) : StreamWalkFrames();
+  // sasrt-nx (2026-11-10, sasrt_stream_cache_drain; port 58; SASRT's run mem14: 104-146 MB of copies in a 288 MB pool, a
+  // chunk going back only once every copy in it has gone, and the copies spread over all of them). With the pool past
+  // 1.5 times its copies and 64 MB, its sparsest chunk is drained: new copies go elsewhere (CopyPool::Allocate takes it
+  // last) and its copies are dropped at each pass (their entries stay: a stream is converted into the upload ring
+  // meanwhile and copied again when it holds, as after any drop); empty, the chunk goes back (ReleaseSlot). A drain not
+  // done in 10 passes is given up. The same pixels. SASRT: one chunk back in its first run, the pool refilled (copies
+  // spread with small holes): weak.
+  static const bool drain_on = REXCVAR_GET(sasrt_stream_cache_drain);
+  CopyPool &pool = g_copy_pool;
+  if (drain_on && pool.draining_ == UINT32_MAX &&
+      pool.Bytes() > g_stream_cache_bytes + g_stream_cache_bytes / 2 + (uint64_t(64) << 20)) {
+    pool.draining_ = pool.SparsestChunk();
+    pool.drain_passes_ = 0;
+  }
+  w.active = true;
+  w.erased = false;
+  w.stream_bucket = w.index_bucket = w.fetch_slot = 0;
+  w.dropped_bytes = w.drained_bytes = w.drain_whole_bytes = 0;
+  w.ms = w.longest_ms = 0.0;
+  w.steps = 0;
+  w.next_start = g_stream_cache_frame + 60;
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-draw #4): a whole copy the drain may take: in the chunk being drained and not drawn for
+// lp2_stream_drain_whole_frames. The drain left every whole copy (objects hold them), and one small one kept 32 MB (LP2:
+// 84 MB of copies in a 320 MB pool). Those of the scene being drawn stay: dropped, they would only be made again.
+static bool DrainTakesWhole(const PoolSpan &copy, uint64_t idle) {
+  static const uint64_t frames = uint64_t(std::max(REXCVAR_GET(lp2_stream_drain_whole_frames), 0));
+  return frames && copy && copy.chunk == g_copy_pool.draining_ && idle >= frames;
+}
+
+// The pass's last frame: the whole entries found, those not drawn since. Every answer, mesh object and last pointer names
+// whole entries, so ClearWholeLast follows at once, a drained copy's drop included (its entry stays).
+static void IdleWalkDropWhole(IdleWalk &w) {
+  const uint64_t frame = g_stream_cache_frame;
+  bool whole_gone = false;
+  const auto why = [&w](uint64_t idle) { return idle >= w.plain_idle_frames ? u32(kDropIdle) : w.why; };
+  std::erase_if(w.whole_streams, [&](const StreamKey &key) {  // what stays in the list is erased below
+    const auto it = g_stream_cache.find(key);
+    if (it == g_stream_cache.end())
+      return true;
+    CachedStream &c = it->second;
+    const uint64_t idle = frame - c.last_used;
+    const bool goes = idle >= w.idle_frames;
+    if (!goes && !DrainTakesWhole(c.copy, idle))
+      return true;
+    whole_gone = true;
+    if (c.copy)
+      NoteWholeDropped(StreamKeyHash{}(key), goes ? why(idle) : u32(kDropDrain));
+    if (!goes) {
+      w.drained_bytes += c.bytes;
+      DropCachedCopy(c);
+    }
+    return !goes;
+  });
+  std::erase_if(w.whole_indices, [&](const IndexKey &key) {
+    const auto it = g_index_cache.find(key);
+    if (it == g_index_cache.end())
+      return true;
+    CachedIndices &c = it->second;
+    const uint64_t idle = frame - c.last_used;
+    const bool goes = idle >= w.idle_frames;
+    if (!goes && !DrainTakesWhole(c.copy, idle))
+      return true;
+    whole_gone = true;
+    if (c.copy)
+      NoteWholeDropped(IndexKeyHash{}(key), goes ? why(idle) : u32(kDropDrain));
+    if (!goes) {
+      w.drained_bytes += c.bytes;
+      DropCachedIndices(c);
+    }
+    return !goes;
+  });
+  EraseStreamEntries(w.whole_streams);
+  EraseIndexEntries(w.whole_indices);
+  if (whole_gone || (w.erased && banjo::renut_gpu::g_ab_off_plain == 60))  // banjo-nx (2026-10-28)
+    ClearWholeLast();
+}
+
+// lp2-nx t101 (2026-12-30, review gpu-draw #2, #4, #5, #6): one line every 600 frames.
+static void IdleWalkReport(const IdleWalk &w) {
+  static uint64_t next = 600;
+  if (g_stream_cache_frame < next)
+    return;
+  next = g_stream_cache_frame + 600;
+  const auto mb = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
+  RGPU_INFO("[renut] stream cache passes: {} streams and {} index ranges cached; the last idle pass {:.2f} ms over {} "
+            "frames, the longest frame of any since the last line {:.2f} ms, of the replaced ranges' passes {:.2f} ms; index "
+            "ranges drawn at a first sighting, no entry made {}, entries with no copy dropped {} (lp2_index_second_sighting)",
+            g_stream_cache.size(), g_index_cache.size(), w.ms, w.steps, g_walk_longest_ms, g_replace_walk.longest_ms,
+            g_index_first_sightings, g_index_ranges_forgotten);
+  RGPU_INFO("[renut] stream cache pressure: {} copies refused ({} whole); whole copies made again within {} frames of a drop, "
+            "MB: idle {:.1f}, copies refused {:.1f}, heap short {:.1f}, memory critical {:.1f}, drain {:.1f}; {:.0f} MB of copies "
+            "in a {:.0f} MB pool, {} chunks given back by draining, {:.1f} MB of whole copies in the drained chunk; {} draws "
+            "with the burn override (lp2_diag_akrid_burn)",
+            g_walk_refused, g_whole_refused, kWholeRemadeFrames, mb(g_whole_remade_bytes[kDropIdle]),
+            mb(g_whole_remade_bytes[kDropRefused]), mb(g_whole_remade_bytes[kDropHeapShort]),
+            mb(g_whole_remade_bytes[kDropCritical]), mb(g_whole_remade_bytes[kDropDrain]), mb(g_stream_cache_bytes),
+            mb(g_copy_pool.Bytes()), g_copy_pool.drained_, mb(w.drain_whole_bytes), g_lp2_burn_draws);
+  g_walk_longest_ms = g_replace_walk.longest_ms = 0.0;
+  g_index_first_sightings = g_index_ranges_forgotten = 0;
+  g_walk_refused = g_whole_refused = g_lp2_burn_draws = 0;
+  std::fill(std::begin(g_whole_remade_bytes), std::end(g_whole_remade_bytes), uint64_t(0));
+}
+
+// The frame's part of the idle pass. No draw holds an entry here (the frame's start).
+static void IdleWalkStep() {
+  IdleWalk &w = g_idle_walk;
+  if (!w.active) {
+    if (g_stream_cache_frame < w.next_start)
+      return;
+    IdleWalkStart(w);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const uint64_t frame = g_stream_cache_frame, bytes_before = g_stream_cache_bytes;
+  const u32 draining = g_copy_pool.draining_;  // UINT32_MAX: none (no copy's chunk)
+  // bangaio-nx (2026-10-29, v5, banjo_renut_stream_second_sighting): a range entry with no copy holds only its count of
+  // stable kicks: it goes after kRangeIdleFrames unused, not idle_frames (20 s).
+  // Bangai-O's sprite ranges move: most are drawn in a frame or two and never again, and the map kept every one for
+  // 20 s (108,892 entries in the v4 console storm, walked here and every 16 frames by DropReplacedRanges).
+  const bool short_idle = SecondSightingOn(), index_short_idle = IndexSecondSightingOn();
+  const bool streams_done = WalkBuckets(
+      g_stream_cache, w.stream_bucket, g_stream_cache.bucket_count() / w.parts + 1, [&](StreamCache::value_type &entry) {
+        CachedStream &c = entry.second;
+        const uint64_t idle = frame - c.last_used;
+        if (idle >= w.idle_frames) {
+          (c.whole ? w.whole_streams : w.streams).push_back(entry.first);
+        } else if (short_idle && idle >= kRangeIdleFrames && !c.copy && !c.whole) {
+          w.streams.push_back(entry.first);
+          ++g_ranges_forgotten;
+        } else if (c.copy && c.copy.chunk == draining && idle >= 1) {
+          if (!c.whole) {
+            w.drained_bytes += c.bytes;
+            DropCachedCopy(c);
+          } else if (DrainTakesWhole(c.copy, idle)) {
+            w.whole_streams.push_back(entry.first);
+          } else {
+            w.drain_whole_bytes += c.bytes;
+          }
+        }
+      });
+  const bool indices_done = WalkBuckets(
+      g_index_cache, w.index_bucket, g_index_cache.bucket_count() / w.parts + 1, [&](IndexCache::value_type &entry) {
+        CachedIndices &c = entry.second;
+        const bool whole = c.whole || entry.first.primitive == kWholeIndexPrimitive;
+        const uint64_t idle = frame - c.last_used;
+        if (idle >= w.idle_frames) {
+          (whole ? w.whole_indices : w.indices).push_back(entry.first);
+        } else if (index_short_idle && idle >= kRangeIdleFrames && !c.copy && !whole) {
+          w.indices.push_back(entry.first);
+          ++g_index_ranges_forgotten;
+        } else if (c.copy && c.copy.chunk == draining && idle >= 1) {
+          if (!whole) {
+            w.drained_bytes += c.bytes;
+            DropCachedIndices(c);
+          } else if (DrainTakesWhole(c.copy, idle)) {
+            w.whole_indices.push_back(entry.first);
+          } else {
+            w.drain_whole_bytes += c.bytes;
+          }
+        }
+      });
+  w.erased |= !w.streams.empty() || !w.indices.empty();
+  EraseStreamEntries(w.streams);
+  EraseIndexEntries(w.indices);
+  DropIdleFetchCopies(w.idle_frames, w.fetch_slot, std::size(g_fetch_pool) / w.parts + 1);  // banjo_renut_fetch_cache
+  const bool done = streams_done && indices_done && w.fetch_slot >= std::size(g_fetch_pool);
+  if (done)
+    IdleWalkDropWhole(w);
+  w.dropped_bytes += bytes_before - g_stream_cache_bytes;  // (only drops above)
+  const double ms = MsSince(start);
+  w.ms += ms;
+  w.longest_ms = std::max(w.longest_ms, ms);
+  ++w.steps;
+  if (!done)
+    return;
+  w.active = false;
+  CopyPool &pool = g_copy_pool;
+  static uint32_t drain_logged = 0;
+  if (w.drained_bytes && drain_logged++ < 16)
+    RGPU_INFO("[renut] stream cache: chunk {} drained ({:.1f} MB of copies dropped; {:.0f} MB of copies in a {:.0f} MB "
+              "pool; {} chunks given back so far by draining, sasrt_stream_cache_drain)", draining,
+              double(w.drained_bytes) / 1048576.0, double(g_stream_cache_bytes) / 1048576.0,
+              double(pool.Bytes()) / 1048576.0, pool.drained_);
+  if (pool.draining_ != UINT32_MAX && ++pool.drain_passes_ >= 10)
+    pool.draining_ = UINT32_MAX;  // whole copies keep it: given up
+  g_walk_longest_ms = std::max(g_walk_longest_ms, w.longest_ms);
+  banjo::renut_gpu::CountStreamCachePressure(w.refused, w.pressure ? w.dropped_bytes : 0);
+  IdleWalkReport(w);
 }
 
 void AdvanceStreamCacheFrameLocked() {
@@ -18845,113 +19333,8 @@ void AdvanceStreamCacheFrameLocked() {
               g_held_reads, g_held_exports.size());
     g_held_reads = 0;
   }
-  if (++g_stream_cache_frame % 60)
-    return;
-  // banjo-nx: banjo_renut_memory_policy's idle time (Renut's kStreamCacheIdleFrames without it), or under pressure
-  // (copies refused at the cap since the last pass, banjo_renut_stream_cache_pressure) kPressureIdleFrames.
-  uint64_t idle_frames = banjo::renut_gpu::StreamCacheIdleFrames(kStreamCacheIdleFrames);
-  const uint64_t refused = g_stream_cache_refused;
-  g_stream_cache_refused = 0;
-  // banjo-nx (2026-10-28, the heap): also when the heap is short (its room below 256 MB, as the prebuilt pipelines'
-  // rule): copies made again when needed are better than a heap that runs out (the d4 crash).
-  bool heap_short = false;
-#if defined(__SWITCH__)
-  {
-    const char *top = static_cast<const char *>(sbrk(0));
-    const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
-    heap_short = room < (uint64_t(256) << 20);
-  }
-#endif
-  const bool pressure =
-      (refused || heap_short) && banjo::renut_gpu::StreamCachePressureOn() && idle_frames > kPressureIdleFrames;
-  const uint64_t bytes_before = g_stream_cache_bytes;
-  if (pressure)
-    idle_frames = kPressureIdleFrames;
-  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): critical: the copies no draw read for 60 frames go (made
-  // again from guest memory when drawn)
-  if (banjo::renut_gpu::MemoryCritical() && banjo::renut_gpu::StreamCachePressureOn() && idle_frames > 60)
-    idle_frames = 60;
-  bool whole_gone = false;  // banjo-nx (2026-10-28): a whole entry among them (see DropReplacedRanges)
-  // bangaio-nx (2026-10-29, v5, banjo_renut_stream_second_sighting): a range entry with no copy holds only its count of
-  // stable kicks: it goes after kRangeIdleFrames unused, not idle_frames (20 s), and only its memo slot is forgotten.
-  // Bangai-O's sprite ranges move: most are drawn in a frame or two and never again, and the map kept every one for
-  // 20 s (108,892 entries in the v4 console storm, walked here and every 16 frames by DropReplacedRanges).
-  const bool short_idle = SecondSightingOn();
-  size_t ranges_gone = 0;
-  const size_t streams_gone =
-      std::erase_if(g_stream_cache, [idle_frames, short_idle, &whole_gone, &ranges_gone](auto &entry) {
-        const CachedStream &c = entry.second;
-        const uint64_t idle = g_stream_cache_frame - c.last_used;
-        if (idle < idle_frames) {
-          if (!short_idle || idle < kRangeIdleFrames || c.copy || c.whole)
-            return false;
-          g_stream_memo.Forget(StreamKeyHash{}(entry.first), &entry);
-          ++ranges_gone;
-          return true;
-        }
-        whole_gone |= c.whole;
-        DropCachedCopy(entry.second);
-        return true;
-      });
-  g_ranges_forgotten += ranges_gone;
-  // sasrt-nx (2026-11-10, sasrt_stream_cache_drain; port 58; SASRT's run mem14: 104-146 MB of copies in a 288 MB pool, a
-  // chunk going back only once every copy in it has gone, and the copies spread over all of them). With the pool past
-  // 1.5 times its copies and 64 MB, its sparsest chunk is drained: new copies go elsewhere (CopyPool::Allocate takes it
-  // last) and its copies no draw used in the last frame are dropped at each pass (their entries stay: a stream is
-  // converted into the upload ring meanwhile and copied again when it holds, as after any drop); empty, the chunk goes
-  // back (ReleaseSlot). Whole-buffer copies (objects hold them) stay; a drain not done in 10 passes is given up. The
-  // same pixels. SASRT: one chunk back in its first run, the pool refilled (copies spread with small holes): weak.
-  {
-    static const bool drain_on = REXCVAR_GET(sasrt_stream_cache_drain);
-    CopyPool &pool = g_copy_pool;
-    if (drain_on && pool.draining_ == UINT32_MAX &&
-        pool.Bytes() > g_stream_cache_bytes + g_stream_cache_bytes / 2 + (uint64_t(64) << 20)) {
-      pool.draining_ = pool.SparsestChunk();
-      pool.drain_passes_ = 0;
-    }
-    if (pool.draining_ != UINT32_MAX) {
-      uint64_t dropped = 0;
-      for (auto &[skey, c] : g_stream_cache) {
-        if (c.copy && c.copy.chunk == pool.draining_ && !c.whole && g_stream_cache_frame - c.last_used >= 1) {
-          dropped += c.bytes;
-          DropCachedCopy(c);
-        }
-      }
-      for (auto &[ikey, c] : g_index_cache) {
-        if (c.copy && c.copy.chunk == pool.draining_ && ikey.primitive != kWholeIndexPrimitive &&
-            g_stream_cache_frame - c.last_used >= 1) {
-          dropped += c.bytes;
-          DropCachedIndices(c);
-        }
-      }
-      static uint32_t drain_logged = 0;
-      if (dropped && drain_logged++ < 16)
-        RGPU_INFO("[renut] stream cache: chunk {} drained ({:.1f} MB of copies dropped; {:.0f} MB of copies in a {:.0f} MB "
-                  "pool; {} chunks given back so far by draining, sasrt_stream_cache_drain)", pool.draining_,
-                  double(dropped) / 1048576.0, double(g_stream_cache_bytes) / 1048576.0,
-                  double(pool.Bytes()) / 1048576.0, pool.drained_);
-      if (++pool.drain_passes_ >= 10)
-        pool.draining_ = UINT32_MAX;  // whole copies or ones used every frame keep it: given up
-    }
-  }
-  const size_t indices_gone = std::erase_if(g_index_cache, [idle_frames, &whole_gone](auto &entry) {
-    if (g_stream_cache_frame - entry.second.last_used < idle_frames)
-      return false;
-    whole_gone |= entry.first.primitive == kWholeIndexPrimitive;
-    DropCachedIndices(entry.second);
-    return true;
-  });
-  // The memos, the last-copy pointers and every mesh and geometry object's answer name entries: cleared when entries
-  // went. banjo-nx (2026-10-28, per-draw night): only then (they were cleared at every pass, before it: the frame after
-  // each pass, a frame in sixty, took every draw's geometry the full way). Nothing reads them in between.
-  if (streams_gone > ranges_gone || indices_gone) {  // bangaio-nx: the short-idle ones forgot their own slots
-    g_stream_memo.Clear();
-    g_index_memo.Clear();
-    if (whole_gone || banjo::renut_gpu::g_ab_off_plain == 60)  // banjo-nx (2026-10-28)
-      ClearWholeLast();
-  }
-  DropIdleFetchCopies(idle_frames);  // banjo-nx (2026-10-27, banjo_renut_fetch_cache)
-  banjo::renut_gpu::CountStreamCachePressure(refused, pressure ? bytes_before - g_stream_cache_bytes : 0);
+  ++g_stream_cache_frame;
+  IdleWalkStep();  // lp2-nx t101 (2026-12-30, review gpu-draw #2): the pass was here, whole, every 60 frames
 }
 
 StreamCacheMemory StreamCacheMemoryLocked() {

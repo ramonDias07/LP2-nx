@@ -134,6 +134,7 @@ std::string FindStackProfileFlag() {
 }
 std::atomic<bool> g_stacks_active{false};
 std::atomic<int> g_stacks_live{-1};  // lp2-nx t61: -1 untouched, 0/1 from the menu (RexSwitchPerfSetStacks)
+std::atomic<int> g_reports_live{-1};  // lp2-nx t101: the same for the 10 s reports (RexSwitchPerfSetReports)
 constexpr u64 kReportSeconds = 10;
 /*
  * Let the game start first. This only delays stack sampling and the first report, which read the
@@ -150,7 +151,7 @@ extern "C" const char* RexAppBuildStamp(void);  // port 193: switch_crash_hooks.
 extern "C" uint8_t* RexGmBase(void);            // ssasr-nx (loads batch M1): guest_memory_switch.cpp, the guest window
 namespace {
 // banjo-nx (2026-11-01, the public build; port 230): whether rex_profile.log is written (logging on, or stack
-// sampling).
+// sampling). lp2-nx t101: "on" is log_level info or finer, and it follows the menu's DIAGNOSTIC LOG live.
 bool g_write_reports = true;
 
 // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup).
@@ -848,6 +849,9 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   FILE* f = g_write_reports ? std::fopen(ReportPath().c_str(), "a") : nullptr;  // banjo-nx (port 230)
   if (!f) {
     g_sample_count = 0;
+    // lp2-nx t101: so the first report after a live turn-on covers its own window only.
+    for (unsigned i = 0; i < kCounterCount; ++i) counters_last[i] = counters_now[i];
+    g_num_hitches.store(0, std::memory_order_relaxed);
     return;
   }
 
@@ -1430,6 +1434,20 @@ FpcrCost MeasureFpcrCost(u64 tick_freq) {
   return out;
 }
 
+// lp2-nx t101 (2026-12-30, review audio-ui #9): the released settings run at log_level "warn" (the log file open for the
+// menu's DIAGNOSTIC LOG), and "not off" wrote this report to the SD every 10 s on every player's console.
+bool LogLevelWantsReports(const std::string& level) {
+  return level != "off" && level != "warn" && level != "warning" && level != "error" && level != "err" &&
+         level != "critical";
+}
+
+// Port 193 (TFU-nx's): the last launch's report kept as rex_profile.prev.log.
+void RotateReport() {
+  const std::string prev = std::string(RexSwitchLogDir()) + "rex_profile.prev.log";
+  std::remove(prev.c_str());
+  if (std::rename(ReportPath().c_str(), prev.c_str()) != 0) std::remove(ReportPath().c_str());
+}
+
 void ProfilerMain(void*) {
   const u64 tick_freq = armGetSystemTickFreq();
 
@@ -1450,9 +1468,10 @@ void ProfilerMain(void*) {
   }
 
   // blur-nx (2026-11-17, audit #29): switch_perf_count_calls (the title's cvar; true when it has none).
+  bool count_calls = true;  // lp2-nx t101: and only while the reports are written (below)
   {
     const std::string value = rex::cvar::GetFlagByName("switch_perf_count_calls");
-    if (value == "false" || value == "0") g_count_calls.store(false, std::memory_order_relaxed);
+    if (value == "false" || value == "0") count_calls = false;
   }
   // Invasive sampling is only enabled explicitly, for diagnostics.
   // The normal mode keeps FPS, CPU and counters, without stopping the game.
@@ -1487,15 +1506,15 @@ void ProfilerMain(void*) {
   for (unsigned i = 0; i < kCounterCount; ++i) {
     counters_last[i] = CounterRead(i);
   }
-  // banjo-nx (2026-11-01, the public build; port 230): rex_profile.log only with logging on (log_level not "off"),
-  // or with stack sampling; port 193's copy of the last one only then too.
-  g_write_reports = rex::cvar::GetFlagByName("log_level") != "off" || sample_stacks;
+  // banjo-nx (2026-11-01, the public build; port 230): rex_profile.log only with logging on (lp2-nx t101: log_level
+  // info or finer), or with stack sampling; port 193's copy of the last one only then too.
+  bool log_on = LogLevelWantsReports(rex::cvar::GetFlagByName("log_level"));
+  g_write_reports = log_on || sample_stacks;
+  g_count_calls.store(count_calls && g_write_reports, std::memory_order_relaxed);
+  std::fprintf(stderr, "switch_perf: the 10 s reports are %s\n", g_write_reports ? "on" : "off (log_level)");
   // Port 193 (TFU-nx's): the last launch's report kept as rex_profile.prev.log, and the build stamp first.
-  if (g_write_reports) {
-    const std::string prev = std::string(RexSwitchLogDir()) + "rex_profile.prev.log";
-    std::remove(prev.c_str());
-    if (std::rename(ReportPath().c_str(), prev.c_str()) != 0) std::remove(ReportPath().c_str());
-  }
+  bool file_begun = g_write_reports;  // lp2-nx t101: this launch's file is made (else at the live turn-on)
+  if (g_write_reports) RotateReport();
   if (FILE* f = g_write_reports ? std::fopen(ReportPath().c_str(), "w") : nullptr) {
     std::fprintf(f, "%s\n", RexAppBuildStamp());
     std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n\n", g_base,
@@ -1535,6 +1554,26 @@ void ProfilerMain(void*) {
       // stopped this loop for good ~10 s after boot (teste68: one report, then none, the menu untouched).
       const int live = g_stacks_live.load(std::memory_order_relaxed);
       const bool want = live < 0 ? sample_stacks : (!flag_path.empty() || live > 0);
+      // lp2-nx t101 (2026-12-30, review audio-ui #9): DIAGNOSTIC LOG turned on in the menu starts the reports at once.
+      // An atomic too, never the registry here. Turned off: they stop after the next report (below).
+      const int reports_live = g_reports_live.load(std::memory_order_relaxed);
+      if (reports_live >= 0) log_on = reports_live > 0;
+      if ((log_on || want) && !g_write_reports) {
+        if (!file_begun) {
+          file_begun = true;
+          RotateReport();
+          FILE* f = want ? nullptr : std::fopen(ReportPath().c_str(), "w");  // (with stacks: the header below)
+          if (f) {
+            std::fprintf(f, "%s\n", RexAppBuildStamp());
+            std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n\n", g_base, g_text_hi);
+            std::fprintf(f, "Stack sampling: disabled (%u ms)\n", unsigned(sample_interval_ns / 1000000ULL));
+            std::fclose(f);
+          }
+        }
+        g_write_reports = true;
+        g_count_calls.store(count_calls, std::memory_order_relaxed);
+        std::fprintf(stderr, "switch_perf: the 10 s reports are on (from the menu)\n");
+      }
       if (want != sample_stacks) {
         sample_stacks = want;
         g_stacks_active.store(want, std::memory_order_relaxed);
@@ -1635,6 +1674,11 @@ void ProfilerMain(void*) {
                          R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, system_core, 1ull << system_core));
       svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
       Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
+      if (g_write_reports && !log_on && !sample_stacks) {  // lp2-nx t101: turned off live; that was the last one
+        g_write_reports = false;
+        g_count_calls.store(false, std::memory_order_relaxed);
+        std::fprintf(stderr, "switch_perf: the 10 s reports are off (from the menu)\n");
+      }
       if (moved) svcSetThreadCoreMask(CUR_THREAD_HANDLE, report_core, report_mask);
       svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2A);
       if (g_ab_active.load(std::memory_order_relaxed)) {
@@ -1992,8 +2036,15 @@ static void AsyncPresentMain(void*) {
     const NvMultiFence fence = a.queue_fence;
     mutexUnlock(&a.mutex);
     const u64 from = armGetSystemTick();
-    __real_nwindowQueueBuffer(nw, slot, has_fence ? &fence : nullptr);
+    const Result queue_rc = __real_nwindowQueueBuffer(nw, slot, has_fence ? &fence : nullptr);
     Note(kQueueBuffer, from);
+    // lp2-nx t101 (2026-12-30, review audio-ui #12): the caller was told 0 already; say it, the first times only.
+    static unsigned queue_failures = 0;  // this thread only
+    if (R_FAILED(queue_rc) && queue_failures < 3) {
+      ++queue_failures;
+      std::fprintf(stderr, "switch_perf: async present: the queue call failed, 0x%x (slot %d)\n", unsigned(queue_rc),
+                   int(slot));
+    }
     s32 next = -1;
     NvMultiFence next_fence{};
     const Result rc = __real_nwindowDequeueBuffer(nw, &next, &next_fence);
@@ -2149,6 +2200,7 @@ void __wrap_svcSleepThread(s64 nano) {
  */
 // asura-nx: whether stack sampling runs (the profiler overlay's pacing panel says it).
 void RexSwitchPerfSetStacks(bool on) { g_stacks_live.store(on ? 1 : 0, std::memory_order_relaxed); }
+void RexSwitchPerfSetReports(bool on) { g_reports_live.store(on ? 1 : 0, std::memory_order_relaxed); }  // lp2-nx t101
 bool RexSwitchPerfStacksActive(void) {
   return g_stacks_active.load(std::memory_order_relaxed);
 }

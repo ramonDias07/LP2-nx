@@ -5,8 +5,8 @@ game's PowerPC code to ARM64, and drawing uses **reNut**, a Direct3D-level rende
 [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base).
 
 > [!NOTE]
-> **Current release: [v1.2.2](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.2.2).** New: a fix for the
-> cause of the refusal when joining another Switch's room (both players need v1.2.2), and for the crash when opening the game without internet. Online over the internet without a PC is experimental
+> **Current release: [v1.2.3](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.2.3).** New: lower video memory use when docked,
+> CPU BOOST that stays on under load, safer saves and updates, the port's menu in Chinese, and a tip for playing online. Online over the internet without a PC is experimental
 > ([guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md)). This repository holds the port's source code (GPL-3.0). The
 > game is not included: you need your own dump of the Xbox 360 disc.
 
@@ -48,12 +48,12 @@ All source projects and their licenses are listed in [THIRD_PARTY_NOTICES.md](TH
 
 ## Install
 
-Download from the [v1.2.2 release](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.2.2):
+Download from the [v1.2.3 release](https://github.com/ramonDias07/LP2-nx/releases/tag/v1.2.3):
 
 | File | Contents |
 | --- | --- |
 | `lp2-nx.nro` | Update only: the same file that is inside the main zip. The game's automatic update downloads this one, and you can also replace it by hand in `switch/lp2-nx/`. New install? Get the zip instead. |
-| `lp2-nx-v1.2.2.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (recommended settings, small log of warnings and errors), `lp2_padrao.toml` (used by RESTORE DEFAULTS), `README.txt` |
+| `lp2-nx-v1.2.3.zip` | `switch/lp2-nx/lp2-nx.nro`, `lp2.toml` (recommended settings, small log of warnings and errors), `lp2_padrao.toml` (used by RESTORE DEFAULTS), `README.txt` |
 | `lp2-nx-chinese-v1.0.2.zip` | `switch/lp2-nx/chinese.dat`: Simplified Chinese text and font. Optional, only for Chinese. |
 | `lp2-nx-installer-v1.0.2b.zip` | Windows installer (`portsetup.exe`), needed for the first install. |
 
@@ -62,7 +62,7 @@ and replace only that file in `switch/lp2-nx/`. Settings, saves and shaders stay
 
 **New install**
 
-1. Copy the `switch` folder from `lp2-nx-v1.2.2.zip` to the root of the SD card (and the one from
+1. Copy the `switch` folder from `lp2-nx-v1.2.3.zip` to the root of the SD card (and the one from
    `lp2-nx-chinese-v1.0.2.zip`, if you want Chinese).
 2. On a Windows 10/11 x64 PC (~25 GB free, 8 GB RAM), run `portsetup.exe` from `lp2-nx-installer-v1.0.2b.zip` with your own
    Xbox 360 disc dump of Lost Planet 2 (no title update). It builds the game files and the shader caches. The steps are in
@@ -97,24 +97,24 @@ public, send it to me in private. English or Portuguese are both fine.
 
 ## Status
 
-| Area | Status (tests on the Switch, releases v1.0.2 to v1.2.0) |
+| Area | Status (tests on the Switch, releases v1.0.2 to v1.2.3) |
 | --- | --- |
 | Progress | Chapter 1 of the campaign played to the end with no crash (best test so far). Later parts are not tested yet. |
-| Performance | Dynamic resolution on (in the included settings): handheld between 540 and 720 lines, docked between 540 and 1080 (720p handheld / 1080p docked output). In a recent test, handheld gameplay at ~28–30 FPS with dynamic resolution on (1% low of 15–24 FPS). |
+| Performance | Dynamic resolution on (in the included settings): handheld between 540 and 720 lines, docked between 540 and 810 (720p handheld / 1080p docked output). In a recent test, handheld gameplay at ~28–30 FPS with dynamic resolution on (1% low of 15–24 FPS). |
 | Shaders | On the first visit to each area the game pauses with the "COMPILING NEW SHADERS" notice and a countdown; later visits to the same area do not pause. Compilation also runs in the background during play. |
 | Saves | Saving and the profile work, also with the network code on. |
 | Audio | Works (game and CGs). |
 | Languages | English. Simplified Chinese works with the optional `chinese.dat` file (PRESS START and MAIN MENU stay in English). |
-| Online | **Experimental**, over System Link: on the same network, or over the internet without a PC (port menu, **Profile** tab, **INTERNET SYSTEM LINK**). Finding rooms over the internet works. A player on PC (Xenia) joined a room on the Switch and played. Two Switches: memeni and a friend played the campaign and a 1v1 match with v1.2.2 (both consoles need it). Thanks to them for testing until it worked! [Guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
+| Online | **Experimental**, over System Link: on the same network, or over the internet without a PC (port menu, **Profile** tab, **INTERNET SYSTEM LINK**). Finding rooms over the internet works. A player on PC (Xenia) joined a room on the Switch and played. Two Switches: memeni and a friend played the campaign and a 1v1 match with v1.2.2 (both consoles need v1.2.2 or newer). Thanks to them for testing until it worked! [Guide with pictures](https://github.com/ramonDias07/LP2-nx/blob/main/docs/online/ONLINE-GUIDE.md) |
 | Achievements | Writes `achievements/names.toml` (PortZone). |
-| Known issues | Some dead Akrids don't show their burnt look, and some can flicker when the camera turns or with the muzzle flash. Transitions are black instead of animated. Shader compile stutters in new areas. Memory limit. |
+| Known issues | Some dead Akrids may still look different from the Xbox 360 version. Long docked sessions are not tested yet with v1.2.3. Transitions are black instead of animated. Shader compile stutters in new areas. Memory limit. |
 
 ## Resolution, clocks and boosts
 
-**Dynamic resolution** (included settings: on in handheld and docked): docked, the 3D image moves between 540 and 1080 lines
-(540/675/810/945/1080) with 1080p output; handheld, between 540 and 720 (540/585/630/675/720) with 720p output. It goes down
+**Dynamic resolution** (included settings: on in handheld and docked): docked, the 3D image moves between 540 and 810 lines
+with 1080p output; handheld, between 540 and 720 (540/585/630/675/720) with 720p output. It goes down
 one step when the GPU averages more than 30 ms per frame (at most one change every 5 s) and up one step at a time after 3 s
-with room to spare. The upscaler and SMAA are off in the included settings.
+with room to spare. The upscaler is off in the included settings.
 
 **Clocks:** the base is the system's own clocks (or your sys-clk/HorizonOC profile); the port does not lock them. If another
 tool keeps changing them, the port's boost pauses and respects it. In handheld, OFFICIAL GPU BOOST and BOOST WITH RAM 1600

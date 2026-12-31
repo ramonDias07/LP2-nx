@@ -555,6 +555,9 @@ XmaContext::~XmaContext() {
   if (av_context_) {
     avcodec_free_context(&av_context_);
   }
+  if (av_packet_) {  // lp2-nx t101: it was never freed (its data is this context's own, FFmpeg frees buf only)
+    av_packet_free(&av_packet_);
+  }
   if (av_frame_) {
     av_frame_free(&av_frame_);
   }
@@ -1012,7 +1015,16 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
   // Allocate ffmpeg stuff:
   av_packet_ = av_packet_alloc();
   assert_not_null(av_packet_);
-  av_packet_->buf = av_buffer_alloc(128 * 1024);
+  // lp2-nx t101 (2026-12-30, review audio-ui #2): the packet's data always points at this context's own frames, never into
+  // buf (it was 128 KB, 40 MB for the 320 contexts, never read or written). buf only has to be set: FFmpeg then takes a
+  // reference instead of copying the data. One a context, not one for all: its count is touched at every decode.
+  av_packet_->buf = av_buffer_alloc(AV_INPUT_BUFFER_PADDING_SIZE);
+  if (!av_packet_->buf) {
+    REXAPU_ERROR("XmaContext {}: Couldn't allocate the packet's buffer", id);
+    return 1;
+  }
+  if (id == 0)
+    REXAPU_INFO("XmaContext: packet buffers of {} bytes a context (were 128 KB)", int(AV_INPUT_BUFFER_PADDING_SIZE));
 
   // find the XMA2 audio decoder
   av_codec_ = avcodec_find_decoder(AV_CODEC_ID_XMAFRAMES);

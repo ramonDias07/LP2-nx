@@ -1158,12 +1158,22 @@ struct Prebuild {
 };
 Prebuild g_prebuild;
 
-plume::RenderShader *PrebuildShader(const ShaderCacheEntry *entry) {
+// lp2-nx t101 (2026-12-30, review gpu-draw #8): a worker's shader; 'lock' holds g_prebuild.mutex and is let go while the
+// shader is made (its text unpacked, or read from the card): the render thread (SpecialisedPipeline) and the game's
+// (PipelineShaderLoaded) take the same mutex. CreateCachedShader is called off this mutex by GetHostShader already (the
+// packages have their own). The caller counts in g_prebuild.building, so no other worker empties 'shaders' meanwhile; when
+// two make the same one, the first in stays.
+plume::RenderShader *PrebuildShader(std::unique_lock<std::mutex> &lock, const ShaderCacheEntry *entry) {
   if (!entry)
     return nullptr;
+  if (const auto it = g_prebuild.shaders.find(entry); it != g_prebuild.shaders.end() && it->second)
+    return it->second.get();
+  lock.unlock();
+  std::unique_ptr<plume::RenderShader> made = CreateCachedShader(State().device.get(), *entry);
+  lock.lock();
   auto &slot = g_prebuild.shaders[entry];
   if (!slot)
-    slot = CreateCachedShader(State().device.get(), *entry);
+    slot = std::move(made);
   return slot.get();
 }
 
@@ -1190,8 +1200,8 @@ void PrebuildWorker() {
     job.stage = Job::Stage::Building;
     ++g_prebuild.building;
     PipelineInputs inputs;
-    inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
-    inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
+    inputs.vertex_shader = PrebuildShader(lock, static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
+    inputs.pixel_shader = PrebuildShader(lock, static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
     inputs.layout = &job.layout->layout;
     const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
     const bool for_draw = job.for_draw;

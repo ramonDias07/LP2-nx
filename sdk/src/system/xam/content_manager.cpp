@@ -16,6 +16,10 @@
 #include <queue>
 #include <string>
 
+#if defined(__SWITCH__)
+#include <unistd.h>  // lp2-nx t101: fsync
+#endif
+
 #include <fmt/format.h>
 
 #include <rex/cvar.h>
@@ -30,6 +34,8 @@
 #include <rex/system/xam/content_manager.h>
 #include <rex/system/xfile.h>
 #include <rex/system/xobject.h>
+
+#include "../../filesystem/devices/write_notes.h"  // lp2-nx t101: what was written to the saves' files
 
 /*
  * Readable copy of the saves and a trace of what happens to them.
@@ -210,6 +216,19 @@ std::string ThatHasInside(const std::filesystem::path& folder) {
   return fmt::format("{} file(s), {} B: {}", how_many, total, text);
 }
 
+// lp2-nx t101 (2026-12-30, review kernel-io #1): what was written through `file` asked down to the card (the console's file
+// system service may keep it back for a while).
+bool SyncFile(FILE* file) {
+  if (fflush(file) != 0) {
+    return false;
+  }
+#if defined(__SWITCH__)
+  return fsync(fileno(file)) == 0;
+#else
+  return true;
+#endif
+}
+
 bool CopyFile(const std::filesystem::path& source, const std::filesystem::path& target) {
   FILE* entry = rex::filesystem::OpenFile(source, "rb");
   if (!entry) {
@@ -238,6 +257,9 @@ bool CopyFile(const std::filesystem::path& source, const std::filesystem::path& 
     ok = false;
   }
   fclose(entry);
+  if (!SyncFile(output)) {  // lp2-nx t101
+    ok = false;
+  }
   if (fclose(output) != 0) {
     ok = false;
   }
@@ -277,6 +299,9 @@ bool SameFiles(const std::filesystem::path& a, const std::filesystem::path& b) {
     if (na != nb || std::memcmp(ba, bb, na) != 0) same = false;
     if (na == 0 || !same) break;
   }
+  // lp2-nx t101 (2026-12-30, diff review a B4): fread gives 0 at an error too; two files that could not be read are not the
+  // same (one of them is deleted on this answer).
+  if (same && (ferror(fa) || ferror(fb))) same = false;
   if (fa) fclose(fa);
   if (fb) fclose(fb);
   return same;
@@ -312,6 +337,217 @@ bool EmptyOrHasEmptyFile(const std::filesystem::path& folder) {
     }
   }
   return !any;
+}
+
+/*
+ * lp2-nx t101 (2026-12-30, review kernel-io #1 and #4): how a save is written again without a moment with no good copy on
+ * the card. Under content_root/xuid/title/, beside the type folders the game lists:
+ *     <type>/<name>            the save
+ *     Rewriting/<type>/<name>  the save before it, while the new one is written and not checked yet
+ *     Replaced/<type>/<name>   the same, once the new one is checked: only waiting to be deleted
+ *     Kept/<type>/<name>.<n>   a copy nobody could tell was whole: never deleted, never read by the game
+ *     Moving/<type>/<name>     a copy being made where a rename was refused: never looked at, made again
+ * In order:
+ *   1. SetAsideContent: <type>/<name> is renamed to Rewriting (one step; refused: the save stays where it is).
+ *   2. The game writes the new save and closes it.
+ *   3. FinishRewrite checks it: no write failed or came short, every file flushed, its size read back.
+ *   4. Good: Rewriting is renamed to Replaced. That one step is the decision; the deletion after it can fail or be cut
+ *      anywhere (deleting straight from Rewriting could leave an emptied folder there, taken for the good save at the
+ *      next start, or the whole older save, put back over the newer one). Not good: the save before it comes back.
+ * PutBackLocked, before any look at a save, finishes what was cut, by what it finds:
+ *   - Rewriting with data: the new save was never checked. The one before it comes back; the new one, if it has data,
+ *     goes to Kept.
+ *   - Rewriting without data: a deletion cut halfway (by an older version). The save stays.
+ *   - Replaced: the save was checked. Replaced is deleted, or put back if the save is gone. (After a refused flush it is
+ *     deleted only from the next start on, when the save has been read from the card itself.)
+ */
+std::filesystem::path SideFolder(const std::filesystem::path& package_path, const char* which) {
+  const std::filesystem::path type_dir = package_path.parent_path();
+  return type_dir.parent_path() / which / type_dir.filename() / package_path.filename();
+}
+
+enum class Inside { kNothing, kData, kUnknown };
+
+// Whether a folder has a file with bytes in it. kUnknown when the card does not answer for the folder or for a file that
+// looks empty: that is never a reason to delete.
+Inside InsideOf(const std::filesystem::path& folder) {
+  std::error_code ec;
+  if (!std::filesystem::exists(folder, ec)) {
+    return ec ? Inside::kUnknown : Inside::kNothing;
+  }
+  {
+    const std::filesystem::directory_iterator probe(folder, ec);  // ListFiles does not tell "empty" from "failed"
+    if (ec) {
+      return Inside::kUnknown;
+    }
+  }
+  Inside inside = Inside::kNothing;
+  for (const auto& f : rex::filesystem::ListFiles(folder)) {
+    Inside one = Inside::kNothing;
+    if (f.type == rex::filesystem::FileInfo::Type::kDirectory) {
+      one = InsideOf(folder / f.name);
+    } else if (f.total_size != 0) {
+      one = Inside::kData;
+    } else {
+      rex::filesystem::FileInfo info;  // a size of 0 is also what a failed stat gives
+      if (!rex::filesystem::GetInfo(folder / f.name, &info)) {
+        one = Inside::kUnknown;
+      } else if (info.total_size != 0) {
+        one = Inside::kData;
+      }
+    }
+    if (one == Inside::kData) {
+      return one;
+    }
+    if (one == Inside::kUnknown) {
+      inside = one;
+    }
+  }
+  return inside;
+}
+
+// Moves a save's folder to a place where there is none: a rename or, refused, a copy compared byte by byte before the
+// original goes. The copy is made in Moving/<type>/<name> and renamed whole, so that `to` never holds half a save. false:
+// `from` is untouched.
+bool MoveSave(const std::filesystem::path& package_path, const std::filesystem::path& from,
+              const std::filesystem::path& to) {
+  std::error_code ec;
+  if (std::filesystem::exists(to, ec) || ec) {
+    REXSYS_WARN("[save] {} not moved: {} is there already", rex::path_to_utf8(from), rex::path_to_utf8(to));
+    return false;
+  }
+  std::filesystem::create_directories(to.parent_path(), ec);
+  ec.clear();
+  std::filesystem::rename(from, to, ec);
+  if (!ec) {
+    return true;
+  }
+  const std::string why = ec.message();
+  const std::filesystem::path moving = SideFolder(package_path, "Moving");
+  uint32_t files = 0;
+  ec.clear();
+  std::filesystem::remove_all(moving, ec);  // one left by a cut
+  bool copied = CopyFolder(from, moving, files) && files != 0 && SameFolder(from, moving);
+  if (copied) {
+    ec.clear();
+    std::filesystem::rename(moving, to, ec);
+    copied = !ec;
+  }
+  ec.clear();
+  if (!copied) {
+    std::filesystem::remove_all(moving, ec);
+    REXSYS_WARN("[save] {} could not be moved to {} ({}), nor copied", rex::path_to_utf8(from), rex::path_to_utf8(to),
+                why);
+    return false;
+  }
+  std::filesystem::remove_all(from, ec);
+  REXSYS_WARN("[save] {} copied to {} (the move was refused: {})", rex::path_to_utf8(from), rex::path_to_utf8(to), why);
+  return true;
+}
+
+// Deletes a leftover copy; true when it is gone.
+bool DeleteCopy(const std::filesystem::path& folder) {
+  std::error_code ec;
+  std::filesystem::remove_all(folder, ec);
+  std::error_code exists_ec;
+  return !std::filesystem::exists(folder, exists_ec) && !exists_ec;
+}
+
+// Puts a save's folder that may or may not be whole out of the way, with every other one kept before it.
+bool KeepSave(const std::filesystem::path& package_path) {
+  const std::filesystem::path base = SideFolder(package_path, "Kept");
+  for (int n = 1; n <= 99; ++n) {
+    std::filesystem::path kept = base;
+    kept += fmt::format(".{}", n);
+    std::error_code ec;
+    if (std::filesystem::exists(kept, ec) || ec) {
+      if (!ec && InsideOf(kept) == Inside::kData && SameFolder(kept, package_path)) {
+        return DeleteCopy(package_path);  // kept already (the original could not be deleted then)
+      }
+      continue;
+    }
+    if (!MoveSave(package_path, package_path, kept)) {
+      return false;
+    }
+    REXSYS_WARN("[save] '{}': the save that was being written is kept in {}",
+                rex::path_to_utf8(package_path.filename()), rex::path_to_utf8(kept));
+    return true;
+  }
+  return false;
+}
+
+struct NewSaveCheck {
+  uint32_t files = 0;
+  uint64_t bytes = 0;
+  std::string bad;       // the first thing found wrong; empty = nothing
+  bool flushed = true;   // false: whole when read back, but the file system refused the flush
+};
+
+// Flushes a file of a save to the card and reads it back whole; empty = good. A refused flush alone does not condemn a
+// save that reads back whole (FinishRewrite then keeps the older one until the next start).
+std::string FlushAndReadBack(const std::filesystem::path& file, uint64_t size, bool& flushed) {
+  // With a guest handle still on it the second open is refused, and the shared handle below flushes it.
+  FILE* f = rex::filesystem::OpenFile(file, "r+b");
+  const bool own = f != nullptr;
+  if (own) {
+    const bool synced = SyncFile(f);
+    const bool closed = fclose(f) == 0;
+    if (!synced || !closed) {
+      flushed = false;
+    }
+  }
+  const auto handle = rex::filesystem::FileHandle::OpenExisting(file, rex::filesystem::FileAccess::kGenericRead);
+  if (!handle) {
+    return "it cannot be opened";
+  }
+  if (!own) {
+    handle->Flush();
+  }
+  uint8_t buffer[8 * 1024];
+  uint64_t at = 0;
+  while (at < size) {
+    size_t n = 0;
+    if (!handle->Read(size_t(at), buffer, sizeof(buffer), &n)) {
+      return "it cannot be read back";
+    }
+    if (n == 0) {
+      break;
+    }
+    at += n;
+  }
+  return at < size ? fmt::format("{} of its {} bytes read back", at, size) : std::string();
+}
+
+// Every file of a save just closed. A file with no bytes is wrong when the save before it had bytes there. Sizes are not
+// compared with the older save's: a smaller save can be a good one.
+void CheckNewSave(const std::filesystem::path& folder, const std::filesystem::path& before, NewSaveCheck& check) {
+  for (const auto& f : rex::filesystem::ListFiles(folder)) {
+    const std::filesystem::path file = folder / f.name;
+    if (f.type == rex::filesystem::FileInfo::Type::kDirectory) {
+      CheckNewSave(file, before / f.name, check);
+      if (!check.bad.empty()) {
+        return;
+      }
+      continue;
+    }
+    std::string why;
+    rex::filesystem::FileInfo info, old;
+    if (!rex::filesystem::GetInfo(file, &info)) {
+      why = "the card does not answer for it";
+    } else if (info.total_size == 0) {
+      if (rex::filesystem::GetInfo(before / f.name, &old) && old.total_size != 0) {
+        why = fmt::format("it is empty ({} bytes before)", old.total_size);
+      }
+    } else {
+      why = FlushAndReadBack(file, info.total_size, check.flushed);
+      check.bytes += info.total_size;
+    }
+    if (!why.empty()) {
+      check.bad = fmt::format("{}: {}", rex::path_to_utf8(f.name), why);
+      return;
+    }
+    ++check.files;
+  }
 }
 
 // The readable copy: <content_backup_root>/<profile id>/<save>/current, and the previous one to .../previous.
@@ -737,11 +973,13 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
     if (ec && !std::filesystem::is_directory(package_path, check_ec)) {
       REXSYS_ERROR("[save] create '{}': could NOT create {} ({})", data.file_name(),
                    rex::path_to_utf8(package_path), ec.value());
+      AbandonRewrite(package_path);  // lp2-nx t101 (review kernel-io #1): the save set aside for it comes back now
       return X_ERROR_ACCESS_DENIED;
     }
   } else if (!std::filesystem::create_directories(package_path)) {
     REXSYS_ERROR("[save] create '{}': could NOT create {}", data.file_name(),
                  rex::path_to_utf8(package_path));
+    AbandonRewrite(package_path);  // lp2-nx t101 (review kernel-io #1)
     return X_ERROR_ACCESS_DENIED;
   }
   auto package = ResolvePackage(root_name, xuid, data);
@@ -832,24 +1070,9 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
 
   REXSYS_INFO("[save] close '{}' (root {}) in {} -> {}", name, root_name,
               rex::path_to_utf8(path), ThatHasInside(path));
-  // blur-nx 1.0.2 (issue #9): a save written again is closed whole: the one set aside for it goes.
-  {
-    bool was_rewriting = false;
-    {
-      auto global_lock = global_critical_region_.Acquire();
-      const auto it = std::find(rewriting_.begin(), rewriting_.end(), path);
-      if (it != rewriting_.end()) {
-        rewriting_.erase(it);
-        was_rewriting = true;
-      }
-    }
-    const std::filesystem::path aside = ResolveSetAsidePath(path);
-    std::error_code ec;
-    if (was_rewriting && std::filesystem::exists(aside, ec)) {
-      std::filesystem::remove_all(aside, ec);
-      REXSYS_INFO("[save] '{}' written again and closed: the save set aside for it is dropped", name);
-    }
-  }
+  // blur-nx 1.0.2 (issue #9): a save written again is closed: the one set aside for it goes. lp2-nx t101 (review
+  // kernel-io #1): once the new one is checked; the older one comes back if it is not good.
+  FinishRewrite(path, name);
   // blur-nx's advice (2026-11-26; renut-ultimate port 333): the readable copy for saved games only. Since port 330
   // a close compares the folder with its last copy byte by byte (SameFolder): nothing for a save of a few KB, a whole
   // extracted DLC folder read at each of its closes (and copied at the first). Off: every closed content, as before.
@@ -907,6 +1130,7 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
   if (ec) {
     return X_ERROR_ACCESS_DENIED;
   }
+  ForgetSetAside(package_path);  // lp2-nx t101: the game deleted this save: an older copy must not come back
 
   uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
   auto header_path =
@@ -924,13 +1148,11 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
 std::filesystem::path ContentManager::ResolveSetAsidePath(const std::filesystem::path& package_path) {
   // content_root/xuid/title/type/name -> content_root/xuid/title/Rewriting/type/name (outside the type's folder, so
   // the game's list of saves never shows it)
-  const std::filesystem::path type_dir = package_path.parent_path();
-  return type_dir.parent_path() / "Rewriting" / type_dir.filename() / package_path.filename();
+  return SideFolder(package_path, "Rewriting");
 }
 
 bool ContentManager::IsPackagePathOpen(const std::filesystem::path& package_path) {
   auto global_lock = global_critical_region_.Acquire();
-  if (std::find(rewriting_.begin(), rewriting_.end(), package_path) != rewriting_.end()) return true;
   for (const auto& [root, package] : open_packages_) {
     if (package && package->package_path() == package_path) return true;
   }
@@ -939,32 +1161,174 @@ bool ContentManager::IsPackagePathOpen(const std::filesystem::path& package_path
 
 void ContentManager::PutBackInterrupted(const std::filesystem::path& package_path) {
   if (!AtomicRewriteOn()) return;  // renut-ultimate: blur_content_atomic_rewrite off, as before
+  if (IsPackagePathOpen(package_path)) return;
+  std::lock_guard<std::mutex> lock(swap_mutex_);
+  PutBackLocked(package_path);
+}
+
+// lp2-nx t101 (2026-12-30, review kernel-io #4): rewritten; the states are in the comment above SideFolder. Before, any
+// folder in Rewriting (one emptied by a cut deletion, or the older save when its deletion had failed) replaced the save.
+void ContentManager::PutBackLocked(const std::filesystem::path& package_path) {
+  // Set aside in this run and still being written: not an unfinished write.
+  if (std::find(rewriting_.begin(), rewriting_.end(), package_path) != rewriting_.end()) return;
   const std::filesystem::path aside = ResolveSetAsidePath(package_path);
+  const std::filesystem::path replaced = SideFolder(package_path, "Replaced");
+  const std::string name = rex::path_to_utf8(package_path.filename());
   std::error_code ec;
-  if (!std::filesystem::exists(aside, ec) || IsPackagePathOpen(package_path)) return;
-  // The game set this save aside to write it again and never closed the new one: what is in its place is that
-  // unfinished write. The save before it comes back.
-  const std::string what = ThatHasInside(package_path);
-  std::filesystem::remove_all(package_path, ec);
+
+  if (std::filesystem::exists(aside, ec)) {
+    const bool here = std::filesystem::exists(package_path, ec);
+    // The same bytes in both places (a put back that had to copy and could not delete the original): one goes.
+    if (here && InsideOf(aside) == Inside::kData && SameFolder(aside, package_path) &&
+        std::find(checked_.begin(), checked_.end(), package_path) == checked_.end()) {
+      checked_.push_back(package_path);
+    }
+    const auto done = std::find(checked_.begin(), checked_.end(), package_path);
+    if (done != checked_.end() && here) {
+      // The save is the newer one and was checked in this run: only the older copy's deletion is missing.
+      if (!DropSetAsideLocked(package_path)) return;
+      checked_.erase(done);
+    } else if (InsideOf(aside) == Inside::kNothing) {
+      REXSYS_WARN("[save] '{}': the copy set aside is empty (its deletion was cut halfway): the save stays -> {}", name,
+                  ThatHasInside(package_path));
+      DeleteCopy(aside);
+    } else if (InsideOf(aside) == Inside::kUnknown) {
+      REXSYS_ERROR("[save] '{}': the card does not answer for the copy set aside in {}: nothing is touched", name,
+                   rex::path_to_utf8(aside));
+      return;
+    } else {
+      // The game set this save aside to write it again and never closed the new one, or the new one was not good: what
+      // is in its place is not known to be whole. The save before it comes back; the other is kept when it has data.
+      const std::string what = ThatHasInside(package_path);
+      bool clear = !here;
+      if (here) {
+        clear = InsideOf(package_path) == Inside::kNothing ? DeleteCopy(package_path) : KeepSave(package_path);
+        std::error_code check_ec;
+        clear = clear && !std::filesystem::exists(package_path, check_ec) && !check_ec;
+      }
+      if (!clear || !MoveSave(package_path, aside, package_path)) {
+        REXSYS_ERROR("[save] '{}': its last write never finished or was not good (it held {}), and the save before it "
+                     "could NOT be put back from {}: what is there is left as it is",
+                     name, what, rex::path_to_utf8(aside));
+        return;
+      }
+      REXSYS_WARN("[save] '{}': its last write never finished or was not good (it held {}): the save before it is back "
+                  "-> {}", name, what, ThatHasInside(package_path));
+    }
+  }
+
+  if (std::filesystem::exists(replaced, ec)) {
+    const Inside now = InsideOf(package_path);
+    if (now == Inside::kNothing && InsideOf(replaced) == Inside::kData) {
+      if (DeleteCopy(package_path) && MoveSave(package_path, replaced, package_path)) {
+        REXSYS_WARN("[save] '{}' was gone: the save before it is back -> {}", name, ThatHasInside(package_path));
+      }
+    } else if (std::find(unflushed_.begin(), unflushed_.end(), package_path) != unflushed_.end()) {
+      // stays until the next start (FinishRewrite)
+    } else if (now == Inside::kData || InsideOf(replaced) == Inside::kNothing) {
+      const bool gone = DeleteCopy(replaced);
+      REXSYS_INFO("[save] '{}': the older copy left by an earlier save {}", name,
+                  gone ? "is deleted" : "could not be deleted; tried again at the next look");
+    }
+  }
+}
+
+// lp2-nx t101 (2026-12-30, review kernel-io #4): the checked save's older copy goes. The rename to Replaced decides;
+// false: neither the rename nor the deletion could be done, and the older save is still whole in Rewriting.
+// `keep_replaced`: only renamed, deleted from the next start on.
+bool ContentManager::DropSetAsideLocked(const std::filesystem::path& package_path, bool keep_replaced) {
+  const std::filesystem::path aside = ResolveSetAsidePath(package_path);
+  const std::filesystem::path replaced = SideFolder(package_path, "Replaced");
+  const std::string name = rex::path_to_utf8(package_path.filename());
+  std::error_code ec;
+  if (!std::filesystem::exists(aside, ec)) return !ec;
+  DeleteCopy(replaced);  // older still
+  std::filesystem::create_directories(replaced.parent_path(), ec);
   ec.clear();
-  std::filesystem::rename(aside, package_path, ec);
-  if (ec) {
-    REXSYS_ERROR("[save] '{}': its last write never finished, and the save before it could NOT be put back from {} "
-                 "({})", rex::path_to_utf8(package_path.filename()), rex::path_to_utf8(aside), ec.message());
+  std::filesystem::rename(aside, replaced, ec);
+  if (!ec) {
+    const bool gone = !keep_replaced && DeleteCopy(replaced);
+    REXSYS_INFO("[save] '{}' written again, checked and closed: the save set aside for it {}", name,
+                gone ? "is dropped" : "is marked as replaced (to be deleted later)");
+    return true;
+  }
+  const std::string why = ec.message();
+  if (!keep_replaced) DeleteCopy(aside);
+  if (InsideOf(aside) == Inside::kNothing) {
+    REXSYS_INFO("[save] '{}' written again, checked and closed: the save set aside for it is dropped (not renamed: {})",
+                name, why);
+    return true;
+  }
+  REXSYS_ERROR("[save] '{}': the older save in {} can be neither renamed ({}) nor deleted", name,
+               rex::path_to_utf8(aside), why);
+  return false;
+}
+
+// lp2-nx t101 (2026-12-30, review kernel-io #1): the close of a save written again.
+void ContentManager::FinishRewrite(const std::filesystem::path& package_path, const std::string& name) {
+  const std::string trouble = rex::filesystem::WriteTrouble(package_path);
+  rex::filesystem::ForgetWriteNotes(package_path);
+  std::lock_guard<std::mutex> lock(swap_mutex_);
+  const auto it = std::find(rewriting_.begin(), rewriting_.end(), package_path);
+  if (it == rewriting_.end()) {
+    // Opened as it was, or new: there is no older copy to go back to.
+    if (!trouble.empty()) REXSYS_ERROR("[save] '{}' closed after a write that went wrong ({})", name, trouble);
     return;
   }
-  REXSYS_WARN("[save] '{}': its last write never finished (the game closed while saving; it held {}): the save "
-              "before it is back -> {}", rex::path_to_utf8(package_path.filename()), what,
-              ThatHasInside(package_path));
+  rewriting_.erase(it);
+  NewSaveCheck check;
+  check.bad = trouble;
+  if (check.bad.empty()) {
+    CheckNewSave(package_path, ResolveSetAsidePath(package_path), check);
+  }
+  if (check.bad.empty() && check.bytes == 0) {
+    check.bad = "no file with data in it";
+  }
+  if (!check.bad.empty()) {
+    REXSYS_ERROR("[save] '{}': the new save is NOT good ({}): the save before it comes back", name, check.bad);
+    PutBackLocked(package_path);
+    return;
+  }
+  REXSYS_INFO("[save] '{}' new save checked: {} file(s), {} bytes read back, flush {}", name, check.files, check.bytes,
+              check.flushed ? "ok" : "REFUSED (the older save stays beside it until the next start)");
+  std::erase(unflushed_, package_path);
+  if (!check.flushed) unflushed_.push_back(package_path);
+  if (!DropSetAsideLocked(package_path, !check.flushed)) {
+    checked_.push_back(package_path);
+  }
+}
+
+// lp2-nx t101 (2026-12-30, review kernel-io #1): the new save could not even be created: the one set aside comes back.
+void ContentManager::AbandonRewrite(const std::filesystem::path& package_path) {
+  std::lock_guard<std::mutex> lock(swap_mutex_);
+  const auto it = std::find(rewriting_.begin(), rewriting_.end(), package_path);
+  if (it == rewriting_.end()) return;
+  rewriting_.erase(it);
+  PutBackLocked(package_path);
+}
+
+// lp2-nx t101 (2026-12-30): the game deleted the save itself: the copies waiting beside it go too.
+void ContentManager::ForgetSetAside(const std::filesystem::path& package_path) {
+  rex::filesystem::ForgetWriteNotes(package_path);
+  if (!AtomicRewriteOn()) return;
+  std::lock_guard<std::mutex> lock(swap_mutex_);
+  std::erase(rewriting_, package_path);
+  std::erase(checked_, package_path);
+  for (const auto& copy : {ResolveSetAsidePath(package_path), SideFolder(package_path, "Replaced")}) {
+    std::error_code ec;
+    if (std::filesystem::exists(copy, ec)) DeleteCopy(copy);
+  }
 }
 
 void ContentManager::PutBackInterruptedUnder(const std::filesystem::path& package_root) {
   if (!AtomicRewriteOn()) return;
-  const std::filesystem::path aside_root = ResolveSetAsidePath(package_root / "x").parent_path();
-  std::error_code ec;
-  if (!std::filesystem::exists(aside_root, ec)) return;
-  for (const auto& f : rex::filesystem::ListFiles(aside_root)) {
-    if (f.type == rex::filesystem::FileInfo::Type::kDirectory) PutBackInterrupted(package_root / f.name);
+  for (const char* which : {"Rewriting", "Replaced"}) {  // lp2-nx t101: and Replaced
+    const std::filesystem::path side_root = SideFolder(package_root / "x", which).parent_path();
+    std::error_code ec;
+    if (!std::filesystem::exists(side_root, ec)) continue;
+    for (const auto& f : rex::filesystem::ListFiles(side_root)) {
+      if (f.type == rex::filesystem::FileInfo::Type::kDirectory) PutBackInterrupted(package_root / f.name);
+    }
   }
 }
 
@@ -973,22 +1337,32 @@ X_RESULT ContentManager::SetAsideContent(uint64_t xuid, const XCONTENT_AGGREGATE
   const std::filesystem::path path = ResolvePackagePath(xuid, data);
   PutBackInterrupted(path);  // an older unfinished write first: the whole save it set aside is the one to keep
   const std::filesystem::path aside = ResolveSetAsidePath(path);
+  std::lock_guard<std::mutex> lock(swap_mutex_);
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) return X_ERROR_FILE_NOT_FOUND;
-  std::filesystem::remove_all(aside, ec);
-  ec.clear();
-  std::filesystem::create_directories(aside.parent_path(), ec);
-  ec.clear();
-  std::filesystem::rename(path, aside, ec);
-  if (ec) {
-    REXSYS_WARN("[save] '{}' could not be set aside while it is written again ({}): deleted as before",
-                data.file_name(), ec.message());
-    return DeleteContent(xuid, data);
+  const bool rewriting = std::find(rewriting_.begin(), rewriting_.end(), path) != rewriting_.end();
+  const bool checked = std::find(checked_.begin(), checked_.end(), path) != checked_.end();
+  std::erase(checked_, path);  // about to be written over
+  rex::filesystem::ForgetWriteNotes(path);
+  const Inside in_aside = InsideOf(aside);
+  if (in_aside != Inside::kNothing) {
+    // lp2-nx t101 (review kernel-io #1): a good save is still set aside (this one's rewrite was never closed, or it could
+    // be neither put back nor dropped). It deleted that one here; it stays, and is what comes back if this write fails.
+    // The one in place is kept too when it may be the better of the two.
+    if (!rewriting) rewriting_.push_back(path);
+    const bool gone = checked || in_aside == Inside::kUnknown ? KeepSave(path) : DeleteCopy(path);
+    REXSYS_WARN("[save] '{}' is written again with an older save still set aside in {}: that one stays there{}",
+                data.file_name(), rex::path_to_utf8(aside), gone ? "" : ", and this one is written over where it is");
+    return gone ? X_ERROR_SUCCESS : X_ERROR_ACCESS_DENIED;
   }
-  {
-    auto global_lock = global_critical_region_.Acquire();
-    if (std::find(rewriting_.begin(), rewriting_.end(), path) == rewriting_.end()) rewriting_.push_back(path);
+  if (std::filesystem::exists(aside, ec)) DeleteCopy(aside);  // nothing in it
+  if (!MoveSave(path, path, aside)) {
+    // lp2-nx t101 (review kernel-io #1): it deleted the save here. The game opens it as it is and writes over it.
+    REXSYS_WARN("[save] '{}' could not be set aside while it is written again: it stays, and is written over",
+                data.file_name());
+    return X_ERROR_ACCESS_DENIED;
   }
+  if (!rewriting) rewriting_.push_back(path);
   REXSYS_INFO("[save] '{}' set aside while the game writes it again (in {} until it is closed)", data.file_name(),
               rex::path_to_utf8(aside));
   return X_ERROR_SUCCESS;
@@ -1004,7 +1378,13 @@ X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_
     }
     package = DetachPackage(it);
   }
+  // lp2-nx t101 (review kernel-io #1): an unmount closes a save being written again as CloseContent does; its older copy
+  // stayed in Rewriting and replaced the newer save at the next start.
+  const std::filesystem::path path = package->package_path();
+  const std::string name = package->GetPackageContentData().file_name();
+  const bool from_package_file = package->from_package_file();
   delete package;
+  if (!from_package_file) FinishRewrite(path, name);
   return X_ERROR_SUCCESS;
 }
 
@@ -1033,6 +1413,7 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
   if (ec) {
     return X_ERROR_ACCESS_DENIED;
   }
+  ForgetSetAside(package_path);  // lp2-nx t101: as DeleteContent
 
   std::error_code ec2;
   bool header_removed = std::filesystem::remove(header_path, ec2);

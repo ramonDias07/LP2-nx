@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>  // lp2-nx t101
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -172,8 +173,9 @@ class ContentManager {
   // blur-nx 1.0.2 (2026-11-26, GitHub issue #9; for every port): a save written again (XamContentCreate's
   // CREATE_ALWAYS and TRUNCATE_EXISTING) used to be deleted first, so a game closed while writing it left it empty.
   // Its folder is moved aside instead (content_root/xuid/title/Rewriting/type/name) until the game closes the new one;
-  // a folder still set aside later (the game closed mid-write) is put back before the save is looked at. Deletes as
-  // before when the move is refused.
+  // a folder still set aside later (the game closed mid-write) is put back before the save is looked at.
+  // lp2-nx t101 (2026-12-30, review kernel-io #1): when the move is refused nothing is deleted (it deleted the save): an
+  // error, the save stays where it is and the game writes over it.
   X_RESULT SetAsideContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
@@ -216,6 +218,13 @@ class ContentManager {
   bool IsPackagePathOpen(const std::filesystem::path& package_path);
   void PutBackInterrupted(const std::filesystem::path& package_path);
   void PutBackInterruptedUnder(const std::filesystem::path& package_root);
+  // lp2-nx t101 (2026-12-30, review kernel-io #1 and #4): the steps of a rewrite (content_manager.cpp says them in order).
+  // The ...Locked ones are called with swap_mutex_ held.
+  void FinishRewrite(const std::filesystem::path& package_path, const std::string& name);
+  void AbandonRewrite(const std::filesystem::path& package_path);
+  void ForgetSetAside(const std::filesystem::path& package_path);
+  bool DropSetAsideLocked(const std::filesystem::path& package_path, bool keep_replaced = false);
+  void PutBackLocked(const std::filesystem::path& package_path);
 
   std::unordered_map<string::string_key_case, ContentPackage*,
                      string::string_key_case::Hash>::iterator
@@ -235,6 +244,14 @@ class ContentManager {
   // blur-nx 1.0.2 (SetAsideContent): the saves set aside in this run whose new one is not closed yet (their set-aside
   // folder is not an unfinished write from an earlier run, so nothing puts it back).
   std::vector<std::filesystem::path> rewriting_;
+  // lp2-nx t101 (2026-12-30, review kernel-io #4): saves closed and checked in this run whose older copy could not be
+  // moved out of Rewriting: that copy is to be deleted, never put back.
+  std::vector<std::filesystem::path> checked_;
+  // ... and those whose flush was refused: their older copy (in Replaced) is not deleted in this run.
+  std::vector<std::filesystem::path> unflushed_;
+  // Guards the three lists above and every move or deletion of a set-aside copy (two guest threads look at the saves).
+  // Taken after global_critical_region_ or alone; nothing asks for the global region while it is held.
+  std::mutex swap_mutex_;
 };
 
 }  // namespace xam

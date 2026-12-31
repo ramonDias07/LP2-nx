@@ -29,8 +29,8 @@ void RexSwitchApmCpuBoost(int mode);
 void RexSwitchApmAllowRam1600(int allow);
 
 /*
- * Requests the profile. Does nothing if 0 was requested, if the console is docked, or if it was
- * already called. If the configuration does not exist in this firmware, apm returns an error and
+ * Requests the profile. Does nothing if 0 was requested, if the console is docked, or if an earlier
+ * call was carried out (lp2-nx t101: a call made docked does not count). If the configuration does not exist in this firmware, apm returns an error and
  * changes nothing.
  */
 void RexSwitchApmApply(void);
@@ -50,6 +50,9 @@ void RexSwitchApmWatch(void);
  */
 int RexSwitchApmRestore(void);
 int RexSwitchApmActive(void);
+/* lp2-nx t101 (2026-12-30): 1 = the last request was carried out (applied or rejected); 1 = apm is in handheld mode now. */
+int RexSwitchApmTried(void);
+int RexSwitchApmHandheld(void);
 int RexSwitchDockedEffective(void);
 
 #ifdef __cplusplus
